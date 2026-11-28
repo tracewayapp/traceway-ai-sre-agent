@@ -1,0 +1,168 @@
+# Example configuration for traceway-sre-agent.
+# Copy to config.yaml, edit, then run: traceway-sre-agent --config config.yaml --check
+# Only the lines marked "required" are needed. Everything else shows its default.
+
+agent:
+  # required. Which coding tool fixes the issue: claude-code or codex.
+  tool: claude-code
+
+  # Model and reasoning effort, passed straight to the tool.
+  # Claude Code: model is an alias (fable, opus, sonnet, haiku) or a full model id.
+  #              effort is low, medium, high, xhigh or max.
+  # Codex:       model is any model your Codex login can use.
+  #              effort is the model_reasoning_effort value (low, medium, high, ...).
+  # Leave either out to use the tool's own default.
+  model: opus
+  effort: high
+
+  # Stop a run that takes longer than this. The job then counts as failed.
+  timeout_minutes: 45
+
+  # Claude Code only. Stop a run that spends more than this many dollars.
+  # max_budget_usd: 10
+
+  # restricted: the tool may edit files in the worktree, run read-only
+  #             commands (traceway, jq, git diff/log/show, rg, grep, ls) and
+  #             the allowed_commands of each repo. Nothing else.
+  # bypass:     the tool may run anything. Only use this on a throwaway machine.
+  permission_mode: restricted
+
+  # Claude Code only. Extra permission rules on top of the built-in list.
+  extra_allowed_tools: []
+  # extra_allowed_tools: ["Bash(make lint)", "Bash(docker compose ps *)"]
+
+  # Extra raw arguments for the tool's command line.
+  extra_args: []
+
+  # Binary name or absolute path. Defaults to `claude` or `codex`.
+  # binary: /opt/homebrew/bin/codex
+
+traceway:
+  # required. The Traceway server. Used to check the profile and to build
+  # dashboard links in pull requests.
+  server_url: https://cloud.tracewayapp.com
+
+  # required. Profile of the read-only `traceway` CLI.
+  # Create it with: traceway login --url <server_url> --profile <name>
+  profile: default
+
+  # Profile of the `traceway-write` CLI, used only to acknowledge pages.
+  # Leave out to use that CLI's current profile.
+  # Create it with: traceway-write login --url <server_url> --profile <name>
+  # write_profile: default
+
+  # Where notifications come from.
+  #   pages          open on-call pages. These can be acknowledged.
+  #   alert_history  alert rule notifications sent to a channel. Covers rules
+  #                  with no escalation policy. Needs traceway CLI 2.0.11+.
+  sources: [pages]
+
+  # How often to ask Traceway for new notifications.
+  poll_interval_seconds: 30
+
+  # Only react to these rule types. Empty means all of them.
+  # Rule types that carry an issue: new_error, error_regression.
+  rule_types: []
+
+  # Only handle pages that were delivered to this organization member.
+  # Set it to the account you put on the on-call schedule for the agent.
+  # Accepts a display name, a numeric user id, or an email (email needs
+  # traceway CLI 2.0.11+). Leave out to handle every page in the projects.
+  # only_paged_user: "SRE Agent"
+
+  # When to acknowledge an on-call page. Acknowledging stops escalation.
+  #   on_pr           after a fix pull request is open (default). If the
+  #                   agent cannot fix it, the page keeps escalating to people.
+  #   on_pickup       as soon as the agent starts working.
+  #   on_any_outcome  after a pull request or an issue is open.
+  #   never           do not acknowledge. traceway-write is then not needed.
+  acknowledge: on_pr
+
+  # Folder that holds the Traceway investigation skill (the one with
+  # SKILL.md). Found automatically in ~/.agents/skills/traceway,
+  # ~/.claude/skills/traceway and ~/.codex/skills/traceway when left out.
+  # skills_dir: ~/.agents/skills/traceway
+
+  # How far back the alert_history source looks on every poll.
+  alert_history_lookback_minutes: 60
+
+  # Binary names or absolute paths.
+  binary: traceway
+  write_binary: traceway-write
+
+forge:
+  # Where pull requests and issues are opened. Only github exists today.
+  kind: github
+
+  # Open pull requests as drafts.
+  draft_prs: true
+
+  # Labels for pull requests and issues. Created when missing.
+  labels: [traceway-sre]
+
+  # Reviewers to request on pull requests (GitHub logins or org/team).
+  reviewers: []
+
+  # Fix branches are named <branch_prefix>fix-<key>-<timestamp>.
+  branch_prefix: traceway-sre/
+
+  # What to do with image files the coding tool saved as evidence.
+  #   assets_branch  push them to the branch below and embed them (default).
+  #   skip           only mention them by file name.
+  evidence_images: assets_branch
+  assets_branch: traceway-sre-assets
+
+  # Binary name or absolute path of the GitHub CLI.
+  binary: gh
+
+# required. Which local repositories hold the code of which Traceway project.
+projects:
+  # Project id (uuid) or exact project name, as shown by `traceway projects list`.
+  - traceway_project: My Backend
+    repos:
+      # Absolute path, or ~/..., or relative to this config file.
+      # The first repo is the primary one. Issues are opened there.
+      - path: ~/code/my-backend
+        # Branch that fixes start from and target.
+        base_branch: main
+        # Git remote to fetch from and push to.
+        remote: origin
+        # Shell commands the coding tool may run here in restricted mode.
+        # Without these it cannot run your tests, so fixes are unverified.
+        allowed_commands:
+          - go test ./...
+          - go build ./...
+        # Display name. Defaults to the folder name.
+        # name: backend
+
+  # A project whose code is split over two repos. The tool gets a worktree
+  # of each and a pull request is opened in every repo it changed.
+  # - traceway_project: 6c26de62-38ad-41bb-8012-74f212d2b7c1
+  #   repos:
+  #     - path: ~/code/shop-api
+  #       allowed_commands: ["npm test"]
+  #     - path: ~/code/shop-web
+  #       allowed_commands: ["npm test", "npm run build"]
+
+runtime:
+  # Worktrees and job files live here while a job runs. Removed afterwards.
+  work_dir: ~/.local/state/traceway-sre-agent/work
+
+  # What was already handled, and which jobs are running.
+  state_file: ~/.local/state/traceway-sre-agent/state.json
+
+  # Raw output of every coding tool run, and the service log.
+  log_dir: ~/.local/state/traceway-sre-agent/logs
+
+  # How many notifications to work on at the same time.
+  max_concurrent_jobs: 1
+
+  # How often to try one notification before giving up. The last attempt
+  # opens an issue that says why the coding tool failed.
+  max_attempts_per_issue: 2
+
+  # How long to wait before retrying a failed attempt.
+  retry_cooldown_minutes: 5
+
+  # Keep the worktree of a failed job for inspection instead of deleting it.
+  keep_failed_worktrees: false

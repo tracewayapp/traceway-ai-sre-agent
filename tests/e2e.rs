@@ -1,0 +1,644 @@
+//! End-to-end tests. The real binary runs against a real git repo with a
+//! local bare remote. `traceway`, `traceway-write`, `gh` and `claude` are
+//! shell stubs that record how they were called.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_traceway-sre-agent");
+const HASH: &str = "927eb0316311e138";
+const PROJECT: &str = "11111111-2222-3333-4444-555555555555";
+
+const TRACEWAY_STUB: &str = r#"#!/bin/sh
+echo "$@" >> "$STUB_DIR/traceway.log"
+case "$1 $2" in
+  "version "*) echo '{"version":"2.0.20"}' ;;
+  "profiles list") echo '{"current":"test","data":[{"name":"test","url":"http://localhost:1","username":"sre@example.com","current":true}]}' ;;
+  "projects list") echo '[{"id":"11111111-2222-3333-4444-555555555555","name":"Demo","role":"owner"}]' ;;
+  "pages list") cat "$STUB_DIR/pages.json" ;;
+  "pages show") cat "$STUB_DIR/page.json" ;;
+  "exceptions show") cat "$STUB_DIR/exception.json" ;;
+  "exceptions list") echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}' ;;
+  "notification-history list") echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}' ;;
+  *) echo '{"error":"usage_error","message":"unknown command","exit_code":2}' >&2; exit 2 ;;
+esac
+"#;
+
+const TRACEWAY_WRITE_STUB: &str = r#"#!/bin/sh
+echo "$@" >> "$STUB_DIR/traceway-write.log"
+case "$1 $2" in
+  "version "*) echo '{"version":"2.0.20"}' ;;
+  "profiles list") echo '{"current":"default","data":[{"name":"default","url":"http://localhost:1","username":"sre@example.com","current":true}]}' ;;
+  "projects list") echo '[{"id":"11111111-2222-3333-4444-555555555555","name":"Demo","role":"owner"}]' ;;
+  "pages ack") echo '{"action":"acknowledge","id":42,"message":"Acknowledged page 42."}' ;;
+  *) echo '{"error":"usage_error","message":"unknown command","exit_code":2}' >&2; exit 2 ;;
+esac
+"#;
+
+const GH_STUB: &str = r#"#!/bin/sh
+echo "$@" >> "$STUB_DIR/gh.log"
+case "$1 $2" in
+  "--version "*) echo "gh version 2.96.0 (stub)" ;;
+  "auth status") exit 0 ;;
+  "repo view") echo '{"nameWithOwner":"acme/demo","url":"https://github.com/acme/demo","viewerPermission":"WRITE"}' ;;
+  "label create") exit 0 ;;
+  "pr list") if [ -f "$STUB_DIR/open-prs.json" ]; then cat "$STUB_DIR/open-prs.json"; else echo '[]'; fi ;;
+  "issue list") echo '[]' ;;
+  "pr create") cat > "$STUB_DIR/pr-body.md"; echo "https://github.com/acme/demo/pull/7" ;;
+  "issue create") cat > "$STUB_DIR/issue-body.md"; echo "https://github.com/acme/demo/issues/8" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+const CLAUDE_STUB: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code stub)"; exit 0; fi
+prompt=$(cat)
+printf '%s\n' "$@" > "$STUB_DIR/claude-args.log"
+printf '%s' "$prompt" > "$STUB_DIR/claude-prompt.txt"
+printf '%s' "$PATH" > "$STUB_DIR/claude-path.txt"
+env > "$STUB_DIR/claude-env.txt"
+evidence=$(printf '%s\n' "$prompt" | sed -n 's/^- evidence folder: //p')
+key=$(printf '%s\n' "$prompt" | sed -n 's/^- key: //p')
+report() {
+  cat <<EOF
+{"type":"result","subtype":"success","is_error":false,"num_turns":5,"total_cost_usd":0.42,"session_id":"s-1","result":"done","structured_output":{"status":"$1","key":"$key","title":"App text was broken","summary":"The app text said broken.","root_cause":"ROOT-CAUSE-TEXT","reasoning":"REASONING-TEXT","fix_summary":"FIX-TEXT","verification":"VERIFY-TEXT","why_not_fixed":"$2","next_steps":"NEXT-TEXT","confidence":"high","evidence":[{"caption":"State before the fix","file":"01-before.txt"}]}}
+EOF
+}
+case "$STUB_SCENARIO" in
+  smoke)
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}' ;;
+  fixed)
+    traceway exceptions show from-the-agent > /dev/null 2>&1
+    printf '$ cat app.txt\nbroken\n' > "$evidence/01-before.txt"
+    echo "fixed" > app.txt
+    report fixed "" ;;
+  not_fixed)
+    echo "half an idea" > app.txt
+    printf '$ cat app.txt\nbroken\n' > "$evidence/01-before.txt"
+    report not_fixed "WHY-NOT-TEXT" ;;
+  claims_fix)
+    report fixed "" ;;
+  crash)
+    echo "boom" >&2; exit 1 ;;
+esac
+"#;
+
+struct Env {
+    _root: tempfile::TempDir,
+    dir: PathBuf,
+    repo: PathBuf,
+    bare: PathBuf,
+    stubs: PathBuf,
+    config: PathBuf,
+}
+
+fn sh(dir: &Path, command: &str) -> String {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`{command}` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn setup(extra_traceway: &str, extra_runtime: &str) -> Env {
+    let root = tempfile::tempdir().unwrap();
+    // Canonical, so paths match what git prints on macOS (/private/var).
+    let dir = root.path().canonicalize().unwrap();
+    let repo = dir.join("demo");
+    let bare = dir.join("origin.git");
+    let stubs = dir.join("stubs");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&stubs).unwrap();
+
+    sh(&dir, "git init --bare --quiet -b main origin.git");
+    sh(
+        &repo,
+        "git init --quiet -b main && git config user.email sre@example.com && \
+         git config user.name 'SRE Test' && git config commit.gpgsign false && \
+         echo broken > app.txt && git add -A && git commit --quiet -m init && \
+         git remote add origin ../origin.git && git push --quiet origin main",
+    );
+
+    write_stub(&stubs, "traceway", TRACEWAY_STUB);
+    write_stub(&stubs, "traceway-write", TRACEWAY_WRITE_STUB);
+    write_stub(&stubs, "gh", GH_STUB);
+    write_stub(&stubs, "claude", CLAUDE_STUB);
+
+    let page = format!(
+        r#"{{"id":42,"organizationId":3,"projectId":"{PROJECT}","ruleId":7,"ruleName":"New errors","ruleType":"new_error","subject":"New error in Demo","body":"New error\n\nException ID: 0b7e7d0c-1111-2222-3333-444455556666\nHash: {HASH}\nOccurred at: 2026-11-25 21:55:32 UTC","url":"/issues/{HASH}","severity":"critical","urgency":"high","status":"open","eventCount":1,"createdAt":"2026-11-25T21:56:00Z","issueHash":"{HASH}"}}"#
+    );
+    fs::write(
+        stubs.join("pages.json"),
+        format!(r#"{{"data":[{page}],"pagination":{{"page":1,"pageSize":100,"total":1,"totalPages":1}}}}"#),
+    )
+    .unwrap();
+    fs::write(
+        stubs.join("page.json"),
+        format!(
+            r#"{{"page":{page},"notifications":[{{"id":1,"pageId":42,"level":1,"iteration":0,"userId":12,"targetDesc":"Sam","methodType":"email","status":"sent","sentAt":"2026-11-25T21:56:05Z"}}],"users":{{"12":"Sam"}}}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        stubs.join("exception.json"),
+        format!(
+            r#"{{"group":{{"exceptionHash":"{HASH}","stackTrace":"boom\nmain()","firstSeen":"2026-11-25T21:55:32Z","lastSeen":"2026-11-25T23:10:00Z","count":9}},"occurrences":[{{"id":"0b7e7d0c-1111-2222-3333-444455556666","exceptionHash":"{HASH}","stackTrace":"boom\nmain() app.txt:1","recordedAt":"2026-11-25T23:10:00Z","traceId":"trace123","serverName":"api-1","appVersion":"1.4.2"}},{{"id":"0b7e7d0c-1111-2222-3333-444455556667","recordedAt":"2026-11-25T21:55:32Z"}}],"pagination":{{"page":1,"pageSize":100,"total":2,"totalPages":1}},"relatedEntity":{{"traceType":"endpoint","id":"0b7e7d0c-1111-2222-3333-444455556668","name":"GET /api/demo","statusCode":500,"duration":1500000,"recordedAt":"2026-11-25T23:10:00Z","traceId":"trace123"}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let config = dir.join("config.yaml");
+    fs::write(
+        &config,
+        format!(
+            r#"agent:
+  tool: claude-code
+  model: opus
+  effort: high
+  timeout_minutes: 2
+  binary: {stubs}/claude
+traceway:
+  server_url: http://localhost:1
+  profile: test
+  poll_interval_seconds: 5
+  binary: {stubs}/traceway
+  write_binary: {stubs}/traceway-write
+  skills_dir: {dir}/no-skill-here
+{extra_traceway}
+forge:
+  binary: {stubs}/gh
+projects:
+  - traceway_project: Demo
+    repos:
+      - path: {repo}
+        allowed_commands: ["cargo test"]
+runtime:
+  work_dir: {dir}/work
+  state_file: {dir}/state/state.json
+  log_dir: {dir}/logs
+{extra_runtime}
+"#,
+            stubs = stubs.display(),
+            dir = dir.display(),
+            repo = repo.display(),
+        ),
+    )
+    .unwrap();
+
+    Env {
+        _root: root,
+        dir,
+        repo,
+        bare,
+        stubs,
+        config,
+    }
+}
+
+impl Env {
+    fn run(&self, scenario: &str, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .arg("--config")
+            .arg(&self.config)
+            .args(args)
+            .env("STUB_DIR", &self.stubs)
+            .env("STUB_SCENARIO", scenario)
+            .env("GH_TOKEN", "must-not-reach-the-agent")
+            .output()
+            .unwrap()
+    }
+
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.stubs.join(name)).unwrap_or_default()
+    }
+
+    fn remote_branches(&self) -> String {
+        sh(&self.bare, "git branch --list --format='%(refname:short)'")
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let text = fs::read_to_string(self.dir.join("state/state.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Nothing of a job may remain on disk or in git.
+    fn assert_clean(&self) {
+        let leftovers: Vec<_> = fs::read_dir(self.dir.join("work"))
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "job folders left behind: {leftovers:?}"
+        );
+        let worktrees = sh(&self.repo, "git worktree list");
+        assert_eq!(worktrees.lines().count(), 1, "worktrees left: {worktrees}");
+        let branches = sh(&self.repo, "git branch --list --format='%(refname:short)'");
+        assert_eq!(branches.trim(), "main", "local branches left: {branches}");
+        assert_eq!(
+            fs::read_to_string(self.repo.join("app.txt")).unwrap(),
+            "broken\n"
+        );
+        assert_eq!(self.state()["active_jobs"], serde_json::json!({}));
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn fix_opens_a_pull_request_acknowledges_and_cleans_up() {
+    let env = setup("", "");
+    let out = env.run("fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // The fix was pushed to a fresh branch, and only there.
+    let branches = env.remote_branches();
+    let branch = branches
+        .lines()
+        .find(|b| b.starts_with(&format!("traceway-sre/fix-{HASH}-")))
+        .unwrap_or_else(|| panic!("no fix branch in: {branches}\n{}", text(&out)));
+    assert_eq!(
+        sh(&env.bare, &format!("git show {branch}:app.txt")).trim(),
+        "fixed"
+    );
+    assert_eq!(sh(&env.bare, "git show main:app.txt").trim(), "broken");
+    let message = sh(&env.bare, &format!("git log -1 --format=%B {branch}"));
+    assert!(message.starts_with("fix: App text was broken"));
+    assert!(message.contains(&format!("Traceway-Issue: {HASH}")));
+
+    // The PR was opened as a draft with the marker in its title.
+    let gh = env.log("gh.log");
+    let create = gh
+        .lines()
+        .find(|l| l.starts_with("pr create"))
+        .expect("no pr create");
+    assert!(create.contains(&format!("--head {branch}")));
+    assert!(create.contains("--base main"));
+    assert!(create.contains("--draft"));
+    assert!(create.contains(&format!("fix: App text was broken [traceway {HASH}]")));
+    assert!(create.contains("--label traceway-sre"));
+    assert!(!gh.contains("issue create"));
+
+    // The body carries the detection facts, the analysis and the evidence.
+    let body = env.log("pr-body.md");
+    for expected in [
+        "on-call page #42",
+        "ROOT-CAUSE-TEXT",
+        "REASONING-TEXT",
+        "FIX-TEXT",
+        "VERIFY-TEXT",
+        "| **Occurrences** | 9 |",
+        "`GET /api/demo`",
+        "Escalation level 1: `email` to `Sam` (sent)",
+        "xychart-beta",
+        "State before the fix (01-before.txt)",
+        "$ cat app.txt",
+        "app.txt | 2 +-",
+        "$0.42",
+        "`opus`",
+        "http://localhost:1/issues/927eb0316311e138?projectId=11111111-2222-3333-4444-555555555555",
+        "acknowledged once this pull request was opened",
+    ] {
+        assert!(
+            body.contains(expected),
+            "PR body is missing {expected:?}\n{body}"
+        );
+    }
+
+    // The page was acknowledged through the write CLI, after the PR.
+    let writes = env.log("traceway-write.log");
+    assert!(
+        writes.contains(&format!("pages ack 42 --project {PROJECT} -o json --yes")),
+        "{writes}"
+    );
+
+    // The coding tool ran restricted, with the model and effort asked for.
+    let args = env.log("claude-args.log");
+    for expected in [
+        "-p",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
+        "--json-schema",
+        "--plugin-dir",
+        "--allowedTools",
+        "Bash(traceway *)",
+        "Bash(cargo test *)",
+        "acceptEdits",
+    ] {
+        assert!(
+            args.lines().any(|l| l == expected),
+            "claude was not given {expected:?}"
+        );
+    }
+    assert!(!args.contains("dangerously"));
+    assert!(!args.contains("traceway-write"));
+
+    // It saw the pinned shim first on PATH, and no forge token.
+    let path = env.log("claude-path.txt");
+    assert!(path.split(':').next().unwrap().ends_with("/bin"), "{path}");
+    assert!(env.log("traceway.log").contains(&format!(
+        "exceptions show from-the-agent --profile test --project {PROJECT}"
+    )));
+    assert!(
+        !env.log("claude-env.txt")
+            .contains("must-not-reach-the-agent")
+    );
+
+    // The prompt names the skill and holds no free text from the alert.
+    let prompt = env.log("claude-prompt.txt");
+    assert!(prompt.contains("traceway-sre:fix"));
+    assert!(prompt.contains(&format!("- issue hash: {HASH}")));
+    assert!(prompt.contains("- occurrence id: 0b7e7d0c-1111-2222-3333-444455556666"));
+    assert!(!prompt.contains("New error in Demo"));
+
+    env.assert_clean();
+    let state = env.state();
+    assert_eq!(state["handled"][HASH]["outcome"], "pr_opened");
+    assert_eq!(
+        state["handled"][HASH]["urls"][0],
+        "https://github.com/acme/demo/pull/7"
+    );
+    assert!(env.dir.join("logs").read_dir().unwrap().count() >= 1);
+
+    // A second run sees the same open page and does nothing.
+    let out = env.run("fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.log("gh.log").matches("pr create").count(), 1);
+    assert_eq!(
+        env.log("traceway-write.log").matches("pages ack").count(),
+        1
+    );
+}
+
+#[test]
+fn no_fix_opens_an_issue_and_leaves_the_page_open() {
+    let env = setup("", "");
+    let out = env.run("not_fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    let gh = env.log("gh.log");
+    let create = gh
+        .lines()
+        .find(|l| l.starts_with("issue create"))
+        .expect("no issue create");
+    assert!(create.contains(&format!(
+        "Traceway alert not auto-fixed: App text was broken [traceway {HASH}]"
+    )));
+    assert!(!gh.contains("pr create"));
+
+    let body = env.log("issue-body.md");
+    assert!(
+        body.contains("## Why it was not fixed\n\nWHY-NOT-TEXT"),
+        "{body}"
+    );
+    assert!(body.contains("## Suggested next steps\n\nNEXT-TEXT"));
+    assert!(body.contains("ROOT-CAUSE-TEXT"));
+    assert!(body.contains("did not report a fix, so those changes were discarded"));
+    assert!(body.contains("left open on purpose, so it keeps escalating to a person"));
+    assert!(body.contains("State before the fix (01-before.txt)"));
+
+    // Nothing was pushed, and the page was not acknowledged.
+    assert_eq!(env.remote_branches().trim(), "main");
+    assert!(!env.log("traceway-write.log").contains("pages ack"));
+
+    env.assert_clean();
+    assert_eq!(env.state()["handled"][HASH]["outcome"], "issue_opened");
+}
+
+#[test]
+fn a_claimed_fix_without_changes_becomes_an_issue() {
+    let env = setup("  acknowledge: on_any_outcome", "");
+    let out = env.run("claims_fix", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    assert!(!env.log("gh.log").contains("pr create"));
+    let body = env.log("issue-body.md");
+    assert!(
+        body.contains("reported a fix but left no file changes"),
+        "{body}"
+    );
+    // on_any_outcome acknowledges for an issue too.
+    assert!(env.log("traceway-write.log").contains("pages ack 42"));
+    env.assert_clean();
+}
+
+#[test]
+fn a_crashing_tool_is_retried_then_reported() {
+    // With no cooldown, one --once run makes both attempts back to back.
+    let env = setup("", "  retry_cooldown_minutes: 0");
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let output = text(&out);
+    assert!(output.contains("attempt 1 of 2 failed"), "{output}");
+
+    // The last attempt opens an issue that says why, with the detection facts.
+    let gh = env.log("gh.log");
+    assert_eq!(gh.matches("issue create").count(), 1);
+    assert!(!gh.contains("pr create"));
+    let body = env.log("issue-body.md");
+    assert!(body.contains("The coding agent run failed"), "{body}");
+    assert!(body.contains("on-call page #42"));
+    assert!(body.contains("| **Attempt** | 2 |"));
+    assert_eq!(env.state()["handled"][HASH]["outcome"], "issue_opened");
+    assert_eq!(env.state()["handled"][HASH]["attempts"], 2);
+    assert!(!env.log("traceway-write.log").contains("pages ack"));
+    env.assert_clean();
+
+    // The raw tool output of both attempts is kept for debugging.
+    let logs: Vec<_> = fs::read_dir(env.dir.join("logs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(!logs.is_empty());
+    assert!(
+        logs.iter()
+            .all(|l| fs::read_to_string(l.path()).unwrap().contains("boom"))
+    );
+}
+
+#[test]
+fn a_failed_attempt_waits_for_the_cooldown() {
+    let env = setup("", "");
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    // One attempt, nothing published, and the retry is left for later.
+    assert!(!env.log("gh.log").contains("create"));
+    assert_eq!(env.state()["handled"][HASH]["outcome"], "failed");
+    assert_eq!(env.state()["handled"][HASH]["attempts"], 1);
+    env.assert_clean();
+}
+
+#[test]
+fn an_open_pull_request_for_the_same_issue_is_not_duplicated() {
+    let env = setup("", "");
+    fs::write(
+        env.stubs.join("open-prs.json"),
+        format!(
+            r#"[{{"url":"https://github.com/acme/demo/pull/3","headRefName":"traceway-sre/fix-{HASH}-20261101000000","title":"fix: earlier"}}]"#
+        ),
+    )
+    .unwrap();
+    let out = env.run("fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    assert!(!env.log("gh.log").contains("create"));
+    assert!(
+        env.log("claude-prompt.txt").is_empty(),
+        "the coding tool should not have run"
+    );
+    // The existing PR counts as the fix, so the page is acknowledged.
+    assert!(env.log("traceway-write.log").contains("pages ack 42"));
+    let state = env.state();
+    assert_eq!(state["handled"][HASH]["outcome"], "covered");
+    assert_eq!(
+        state["handled"][HASH]["urls"][0],
+        "https://github.com/acme/demo/pull/3"
+    );
+}
+
+#[test]
+fn dry_run_changes_nothing() {
+    let env = setup("", "");
+    let out = env.run("fixed", &["--once", "--dry-run"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("dry run: page:42"), "{stdout}");
+    assert!(stdout.contains("## How Traceway detected it"));
+    assert!(stdout.contains("| **Occurrences** | 9 |"));
+    assert!(stdout.contains(&format!("traceway-sre/fix-{HASH}-<timestamp>")));
+
+    assert!(!env.log("gh.log").contains("create"));
+    assert!(env.log("claude-prompt.txt").is_empty());
+    assert!(env.log("traceway-write.log").is_empty());
+    assert_eq!(env.remote_branches().trim(), "main");
+    assert!(!env.dir.join("state/state.json").exists());
+}
+
+#[test]
+fn leftovers_from_a_killed_run_are_swept_at_startup() {
+    let env = setup("", "");
+    // Simulate a worker that died mid-job: a worktree, a job folder, and a
+    // state file that still lists them.
+    let job_dir = env.dir.join("work/deadbeefdeadbeef-20261101000000");
+    let worktree = job_dir.join("repos/demo");
+    fs::create_dir_all(job_dir.join("repos")).unwrap();
+    sh(
+        &env.repo,
+        &format!(
+            "git worktree add --quiet -b traceway-sre/fix-deadbeefdeadbeef-20261101000000 '{}' main",
+            worktree.display()
+        ),
+    );
+    fs::create_dir_all(env.dir.join("state")).unwrap();
+    fs::write(
+        env.dir.join("state/state.json"),
+        serde_json::json!({
+            "version": 0,
+            "handled": {},
+            "active_jobs": {
+                "deadbeefdeadbeef-20261101000000": {
+                    "key": "deadbeefdeadbeef",
+                    "started_at": "2026-11-01T00:00:00Z",
+                    "job_dir": job_dir,
+                    "worktrees": [{
+                        "repo": env.repo,
+                        "path": worktree,
+                        "branch": "traceway-sre/fix-deadbeefdeadbeef-20261101000000"
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // No pending pages this time.
+    fs::write(
+        env.stubs.join("pages.json"),
+        r#"{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}"#,
+    )
+    .unwrap();
+
+    let out = env.run("fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("left behind by an earlier run"));
+    assert!(!job_dir.exists());
+    env.assert_clean();
+}
+
+#[test]
+fn check_passes_on_a_working_setup_and_fails_on_a_broken_one() {
+    let env = setup("", "");
+    let out = env.run("smoke", &["--check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for expected in [
+        "PASS  config file",
+        "PASS  Claude Code: 9.9.9",
+        "PASS  GitHub: gh version 2.96.0 (stub), logged in",
+        "PASS  traceway CLI: 2.0.20",
+        "PASS  traceway-write CLI: 2.0.20",
+        "PASS  profile: 'test' at http://localhost:1 as sre@example.com",
+        "PASS  project: Demo (11111111-2222-3333-4444-555555555555) -> 1 repo(s)",
+        "PASS  on-call pages: Demo: 1 open right now",
+        "PASS  write profile: 'default' at http://localhost:1 is logged in",
+        "NOTE  agent writes",
+        "PASS  demo:",
+        "acme/demo (write)",
+        "WARN  Traceway skill",
+        "PASS  live test: answered \"ok\"",
+        "0 failed",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "check output is missing {expected:?}\n{stdout}"
+        );
+    }
+
+    // Point the config at a profile that does not exist.
+    let broken = fs::read_to_string(&env.config)
+        .unwrap()
+        .replace("profile: test", "profile: nope");
+    fs::write(&env.config, broken).unwrap();
+    let out = env.run("smoke", &["--check", "--offline"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!out.status.success());
+    assert!(stdout.contains("FAIL  profile: 'nope' does not exist. Run: traceway login --url http://localhost:1 --profile nope"), "{stdout}");
+    assert!(stdout.contains("NOTE  live test: skipped because of --offline"));
+}
+
+#[test]
+fn a_bad_config_exits_with_the_config_error_code() {
+    let env = setup("", "");
+    fs::write(&env.config, "agent:\n  tool: copilot\n").unwrap();
+    let out = env.run("fixed", &["--once"]);
+    assert_eq!(out.status.code(), Some(78), "{}", text(&out));
+    let out = env.run("fixed", &["supervise"]);
+    assert_eq!(out.status.code(), Some(78));
+}

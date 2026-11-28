@@ -1,0 +1,8 @@
+{
+  "name": "traceway-sre",
+  "version": "0.1.0",
+  "description": "Skills the Traceway SRE agent loads into Claude Code or Codex for an unattended fix job.",
+  "author": {
+    "name": "TracewayApp"
+  }
+}
