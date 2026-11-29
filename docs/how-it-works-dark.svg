@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 548" width="980" height="548" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="title">How the Traceway AI SRE Agent works</title>
+<desc id="desc">A loop of five steps: poll Traceway, investigate, fix, commit and open a pull request, acknowledge the page, then poll again.</desc>
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1.5 1.5 L10 6 L1.5 10.5" fill="none" stroke="#58a6ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<circle cx="490" cy="318" r="176" fill="none" stroke="#3d444d" stroke-width="1.5" stroke-dasharray="2 7" stroke-linecap="round"/>
+<path d="M538.4 148.8 A176 176 0 0 1 636.0 219.7" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M665.9 311.7 A176 176 0 0 1 628.6 426.5" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M550.3 483.3 A176 176 0 0 1 429.7 483.3" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M351.4 426.5 A176 176 0 0 1 314.1 311.7" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M344.0 219.7 A176 176 0 0 1 441.6 148.8" fill="none" stroke="#58a6ff" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow)"/>
+<circle cx="490" cy="318" r="92" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
+<text x="490" y="306" text-anchor="middle" font-size="19" font-weight="700" fill="#f0f6fc">AI SRE Agent</text>
+<text x="490" y="330" text-anchor="middle" font-size="13.5" fill="#9198a1">runs unattended,</text>
+<text x="490" y="348" text-anchor="middle" font-size="13.5" fill="#9198a1">every 30 seconds</text>
+<circle cx="490.0" cy="142.0" r="36" fill="#f0f6fc"/>
+<text x="490.0" y="151.0" text-anchor="middle" font-size="26" font-weight="700" fill="#0d1117">1</text>
+<text x="490.0" y="48.0" text-anchor="middle" font-size="20" font-weight="700" fill="#f0f6fc">Poll</text>
+<text x="490.0" y="71.0" text-anchor="middle" font-size="14.5" fill="#9198a1">Ask Traceway for new</text>
+<text x="490.0" y="90.0" text-anchor="middle" font-size="14.5" fill="#9198a1">on-call pages and alerts</text>
+<circle cx="657.4" cy="263.6" r="36" fill="#f0f6fc"/>
+<text x="657.4" y="272.6" text-anchor="middle" font-size="26" font-weight="700" fill="#0d1117">2</text>
+<text x="711.4" y="247.6" text-anchor="start" font-size="20" font-weight="700" fill="#f0f6fc">Investigate</text>
+<text x="711.4" y="270.6" text-anchor="start" font-size="14.5" fill="#9198a1">Claude Code or Codex finds the</text>
+<text x="711.4" y="289.6" text-anchor="start" font-size="14.5" fill="#9198a1">root cause in your Traceway data</text>
+<circle cx="593.5" cy="460.4" r="36" fill="#f0f6fc"/>
+<text x="593.5" y="469.4" text-anchor="middle" font-size="26" font-weight="700" fill="#0d1117">3</text>
+<text x="647.5" y="444.4" text-anchor="start" font-size="20" font-weight="700" fill="#f0f6fc">Fix</text>
+<text x="647.5" y="467.4" text-anchor="start" font-size="14.5" fill="#9198a1">Change the code in a fresh</text>
+<text x="647.5" y="486.4" text-anchor="start" font-size="14.5" fill="#9198a1">worktree and prove it with tests</text>
+<circle cx="386.5" cy="460.4" r="36" fill="#f0f6fc"/>
+<text x="386.5" y="469.4" text-anchor="middle" font-size="26" font-weight="700" fill="#0d1117">4</text>
+<text x="332.5" y="444.4" text-anchor="end" font-size="20" font-weight="700" fill="#f0f6fc">Commit</text>
+<text x="332.5" y="467.4" text-anchor="end" font-size="14.5" fill="#9198a1">Push a branch and open a pull</text>
+<text x="332.5" y="486.4" text-anchor="end" font-size="14.5" fill="#9198a1">request with the full analysis</text>
+<circle cx="322.6" cy="263.6" r="36" fill="#f0f6fc"/>
+<text x="322.6" y="272.6" text-anchor="middle" font-size="26" font-weight="700" fill="#0d1117">5</text>
+<text x="268.6" y="247.6" text-anchor="end" font-size="20" font-weight="700" fill="#f0f6fc">Acknowledge</text>
+<text x="268.6" y="270.6" text-anchor="end" font-size="14.5" fill="#9198a1">Acknowledge the page, clean up,</text>
+<text x="268.6" y="289.6" text-anchor="end" font-size="14.5" fill="#9198a1">and go back to polling</text>
+</svg>
