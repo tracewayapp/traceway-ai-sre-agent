@@ -15,6 +15,9 @@ pub struct Config {
     pub projects: Vec<ProjectConfig>,
     #[serde(default)]
     pub runtime: RuntimeConfig,
+    /// Where the agent sends its own traces and logs. Off when absent.
+    #[serde(default)]
+    pub telemetry: Option<crate::telemetry::TelemetryConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -343,6 +346,15 @@ fn default_log_dir() -> PathBuf {
     state_root().join("logs")
 }
 
+/// Where the config is looked for when `--config` is not given, in order.
+/// The first one that exists is used. Files are never merged.
+pub fn search_paths() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("config.yaml"),
+        home_dir().join(".config/traceway-sre-agent/config.yaml"),
+    ]
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -463,6 +475,9 @@ impl Config {
         if self.runtime.max_attempts_per_issue == 0 {
             bail!("runtime.max_attempts_per_issue must be at least 1");
         }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.validate()?;
+        }
         Ok(())
     }
 }
@@ -562,6 +577,49 @@ runtime:
         assert_eq!(cfg.projects.len(), 1);
         assert_eq!(cfg.projects[0].repos[0].allowed_commands.len(), 2);
         assert_eq!(cfg.forge.assets_branch, "traceway-sre-assets");
+    }
+
+    #[test]
+    fn telemetry_is_optional_and_validated() {
+        let cfg = Config::parse(MINIMAL, Path::new("/tmp")).unwrap();
+        assert!(cfg.telemetry.is_none());
+
+        let with = format!(
+            "{MINIMAL}telemetry:\n  url: https://cloud.tracewayapp.com/\n  token: abcdef0123456789\n"
+        );
+        let cfg = Config::parse(&with, Path::new("/tmp")).unwrap();
+        let telemetry = cfg.telemetry.as_ref().unwrap();
+        assert_eq!(telemetry.service_name, "traceway-sre-agent");
+        assert_eq!(telemetry.environment, "production");
+        assert!(telemetry.capture_content);
+        assert_eq!(
+            telemetry.traces_url(),
+            "https://cloud.tracewayapp.com/api/otel/v1/traces"
+        );
+        // The token is not printed with the rest of the config.
+        assert!(!format!("{cfg:?}").contains("abcdef0123456789"));
+
+        let full = format!(
+            "{MINIMAL}telemetry:\n  url: http://localhost:8082\n  token: abcdef0123456789\n  \
+             service_name: sre-eval\n  environment: ci\n  capture_content: false\n"
+        );
+        let cfg = Config::parse(&full, Path::new("/tmp")).unwrap();
+        let telemetry = cfg.telemetry.unwrap();
+        assert_eq!(telemetry.service_name, "sre-eval");
+        assert_eq!(telemetry.environment, "ci");
+        assert!(!telemetry.capture_content);
+
+        for bad in [
+            "telemetry:\n  url: cloud.tracewayapp.com\n  token: abcdef0123456789\n",
+            "telemetry:\n  url: https://cloud.tracewayapp.com\n  token: ''\n",
+            "telemetry:\n  url: https://cloud.tracewayapp.com\n",
+            "telemetry:\n  url: https://t.example\n  token: abcdef0123456789\n  bogus: 1\n",
+        ] {
+            assert!(
+                Config::parse(&format!("{MINIMAL}{bad}"), Path::new("/tmp")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

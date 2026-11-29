@@ -17,6 +17,7 @@ use crate::forge::{self, ExistingKind};
 use crate::job::{self, JobCtx, JobOutcome, ResolvedProject};
 use crate::report::{self, Kind, ReportInput, RunDetails};
 use crate::state::{HandledRecord, InstanceLock, Outcome, State, StateStore};
+use crate::telemetry;
 use crate::traceway::sources::{
     AlertHistorySource, ManualSource, Notification, NotificationSource, PagesSource,
 };
@@ -134,8 +135,17 @@ impl Daemon {
         let cfg = &self.ctx.cfg;
         let record = self.ctx.state.read(|s| s.handled.get(&n.key).cloned());
         let known_uid = record.as_ref().is_some_and(|r| r.uids.contains(&n.uid));
+        // Another notification about a key whose last attempt failed is the
+        // same work. It continues that attempt count and waits out the same
+        // cooldown, instead of starting over as attempt 1 right away. A
+        // manual trigger always starts fresh.
+        let continues = known_uid
+            || (n.source != SourceKind::Manual
+                && record.as_ref().is_some_and(|r| {
+                    !r.outcome.is_final() && r.attempts < cfg.runtime.max_attempts_per_issue
+                }));
 
-        if let (Some(record), true) = (&record, known_uid) {
+        if let (Some(record), true) = (&record, continues) {
             if record.outcome.is_final() {
                 return Ok(Decision::Skip);
             }
@@ -155,18 +165,33 @@ impl Daemon {
         if !known_uid {
             // A new notification about something already being worked on:
             // an open PR or issue covers it.
-            let primary = &project.repos[0];
-            let existing = self
-                .ctx
-                .forge
-                .find_existing(&primary.path, &n.key, &cfg.forge.branch_prefix)
-                .await
-                .context("could not look for an existing PR or issue")?;
+            // A fix is a pull request in every repo it changed, which need
+            // not include the first one.
+            let mut existing = None;
+            for repo in &project.repos {
+                existing = self
+                    .ctx
+                    .forge
+                    .find_existing(&repo.path, &n.key, &cfg.forge.branch_prefix)
+                    .await
+                    .context("could not look for an existing PR or issue")?;
+                if existing.is_some() {
+                    break;
+                }
+            }
             if let Some(existing) = existing {
                 info!(
                     uid = %n.uid, key = %n.key, url = %existing.url,
                     "already covered by an open {}",
                     if existing.kind == ExistingKind::PullRequest { "pull request" } else { "issue" }
+                );
+                telemetry::poll_event(
+                    "notification.covered",
+                    &[
+                        ("sre.notification.uid", &n.uid),
+                        ("sre.job.key", &n.key),
+                        ("sre.job.urls", &existing.url),
+                    ],
                 );
                 let should_ack = !self.opts.dry_run
                     && match cfg.traceway.acknowledge {
@@ -195,12 +220,13 @@ impl Daemon {
                     if !entry.uids.contains(&n.uid) {
                         entry.uids.push(n.uid.clone());
                     }
+                    s.retries.retain(|_, r| r.key != n.key);
                 })?;
                 return Ok(Decision::Skip);
             }
         }
 
-        let attempt = match (&record, known_uid) {
+        let attempt = match (&record, continues) {
             (Some(record), true) => record.attempts + 1,
             _ => 1,
         };
@@ -208,7 +234,28 @@ impl Daemon {
     }
 
     fn record(&self, n: &Notification, attempt: u32, outcome: &JobOutcome) {
+        let cfg = &self.ctx.cfg;
+        let will_retry =
+            outcome.outcome == Outcome::Failed && attempt < cfg.runtime.max_attempts_per_issue;
+        // A failed attempt is retried when its source returns the
+        // notification again. Two kinds may never come back: a page this
+        // agent acknowledged on pickup is no longer open, and an alert
+        // firing ages out of the lookback window. Those are kept in the state.
+        let keep_for_retry = will_retry
+            && match n.source {
+                SourceKind::Pages => cfg.traceway.acknowledge == AckMode::OnPickup,
+                SourceKind::AlertHistory => true,
+                SourceKind::Manual => false,
+            };
         let result = self.ctx.state.update(|s| {
+            if keep_for_retry {
+                s.retries.insert(n.uid.clone(), n.clone());
+            } else if will_retry {
+                s.retries.remove(&n.uid);
+            } else {
+                // Published, or given up on: the key is done.
+                s.retries.retain(|_, r| r.key != n.key);
+            }
             let entry = s
                 .handled
                 .entry(n.key.clone())
@@ -321,10 +368,11 @@ impl Daemon {
 
         for source in self.sources.clone() {
             let kind = source.kind();
-            let notifications = match source.poll().await {
+            let mut notifications = match source.poll().await {
                 Ok(list) => {
                     if self.failing.remove(&kind) {
                         info!("the {} source recovered", kind.label());
+                        telemetry::poll_event("source.recovered", &[("sre.source", kind.label())]);
                     }
                     list
                 }
@@ -332,12 +380,27 @@ impl Daemon {
                     // Log an outage once, then stay quiet until it recovers.
                     if self.failing.insert(kind) {
                         warn!("could not poll the {} source: {err:#}", kind.label());
+                        telemetry::poll_error(
+                            "SourcePollFailed",
+                            &err,
+                            &[("sre.source", kind.label())],
+                        );
                     } else {
                         debug!("the {} source is still failing: {err:#}", kind.label());
                     }
                     continue;
                 }
             };
+            // Unfinished work this source no longer returns.
+            let retries: Vec<Notification> = self.ctx.state.read(|s| {
+                let pending = s.retries.values().filter(|r| r.source == kind);
+                pending.cloned().collect()
+            });
+            for retry in retries {
+                if !notifications.iter().any(|n| n.uid == retry.uid) {
+                    notifications.push(retry);
+                }
+            }
             debug!(
                 "{} pending {} notification(s)",
                 notifications.len(),
@@ -359,6 +422,11 @@ impl Daemon {
                     Ok(Decision::Run { attempt }) => attempt,
                     Err(err) => {
                         warn!(uid = %n.uid, "could not decide what to do: {err:#}");
+                        telemetry::poll_error(
+                            "DecideFailed",
+                            &err,
+                            &[("sre.notification.uid", &n.uid)],
+                        );
                         continue;
                     }
                 };
@@ -386,10 +454,15 @@ impl Daemon {
                 in_flight.insert(n.key.clone());
                 let ctx = self.ctx.clone();
                 let source = source.clone();
-                jobs.spawn(async move {
+                telemetry::poll_event(
+                    "job.started",
+                    &[("sre.notification.uid", &n.uid), ("sre.job.key", &n.key)],
+                );
+                // The job is a trace of its own that links back to this poll.
+                jobs.spawn(telemetry::PollScope::current().spawnable(async move {
                     let outcome = job::run_job(&ctx, &project, source.as_ref(), &n, attempt).await;
                     (n, attempt, outcome)
-                });
+                }));
                 started += 1;
             }
         }
@@ -478,6 +551,7 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
     });
 
     if !opts.dry_run {
+        job::report_interrupted(&state);
         let swept = job::sweep_leftovers(&state).await;
         if swept > 0 {
             info!("cleaned up {swept} job(s) left behind by an earlier run");
@@ -526,7 +600,11 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
     tokio::pin!(parent_gone);
 
     loop {
-        let started = daemon.poll_once(&mut jobs, &mut in_flight).await;
+        // A poll cycle is exported only when it did something, failed, or a
+        // heartbeat is due. See `telemetry::scope`.
+        let poll = telemetry::begin_poll();
+        let started = poll.run(daemon.poll_once(&mut jobs, &mut in_flight)).await;
+        poll.finish(started);
 
         if opts.once && jobs.is_empty() && (started == 0 || opts.dry_run) {
             break;

@@ -17,7 +17,7 @@ case "$1 $2" in
   "version "*) echo '{"version":"2.0.20"}' ;;
   "profiles list") echo '{"current":"test","data":[{"name":"test","url":"http://localhost:1","username":"sre@example.com","current":true}]}' ;;
   "projects list") echo '[{"id":"11111111-2222-3333-4444-555555555555","name":"Demo","role":"owner"}]' ;;
-  "pages list") cat "$STUB_DIR/pages.json" ;;
+  "pages list") if [ -f "$STUB_DIR/acked" ]; then echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}'; else cat "$STUB_DIR/pages.json"; fi ;;
   "pages show") cat "$STUB_DIR/page.json" ;;
   "exceptions show") cat "$STUB_DIR/exception.json" ;;
   "exceptions list") echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}' ;;
@@ -32,7 +32,13 @@ case "$1 $2" in
   "version "*) echo '{"version":"2.0.20"}' ;;
   "profiles list") echo '{"current":"default","data":[{"name":"default","url":"http://localhost:1","username":"sre@example.com","current":true}]}' ;;
   "projects list") echo '[{"id":"11111111-2222-3333-4444-555555555555","name":"Demo","role":"owner"}]' ;;
-  "pages ack") echo '{"action":"acknowledge","id":42,"message":"Acknowledged page 42."}' ;;
+  "pages ack")
+    if [ -f "$STUB_DIR/acked" ]; then
+      echo '{"error":"api_error","message":"{\"error\":\"Page is not open\",\"status\":\"acknowledged\"}","exit_code":1}' >&2; exit 1
+    fi
+    # Opt-in: behave like the server, where an acknowledged page is no longer open.
+    if [ -f "$STUB_DIR/ack-closes-page" ]; then touch "$STUB_DIR/acked"; fi
+    echo '{"action":"acknowledge","id":42,"message":"Acknowledged page 42."}' ;;
   *) echo '{"error":"usage_error","message":"unknown command","exit_code":2}' >&2; exit 2 ;;
 esac
 "#;
@@ -44,7 +50,10 @@ case "$1 $2" in
   "auth status") exit 0 ;;
   "repo view") echo '{"nameWithOwner":"acme/demo","url":"https://github.com/acme/demo","viewerPermission":"WRITE"}' ;;
   "label create") exit 0 ;;
-  "pr list") if [ -f "$STUB_DIR/open-prs.json" ]; then cat "$STUB_DIR/open-prs.json"; else echo '[]'; fi ;;
+  "pr list")
+    # open-prs-<repo folder>.json answers for one repo only.
+    if [ -f "$STUB_DIR/open-prs-$(basename "$PWD").json" ]; then cat "$STUB_DIR/open-prs-$(basename "$PWD").json"
+    elif [ -f "$STUB_DIR/open-prs.json" ]; then cat "$STUB_DIR/open-prs.json"; else echo '[]'; fi ;;
   "issue list") echo '[]' ;;
   "pr create") cat > "$STUB_DIR/pr-body.md"; echo "https://github.com/acme/demo/pull/7" ;;
   "issue create") cat > "$STUB_DIR/issue-body.md"; echo "https://github.com/acme/demo/issues/8" ;;
@@ -492,6 +501,107 @@ fn a_failed_attempt_waits_for_the_cooldown() {
 }
 
 #[test]
+fn a_page_acknowledged_on_pickup_is_still_retried() {
+    let env = setup("  acknowledge: on_pickup", "");
+    // As on a real server, acknowledging takes the page out of the open list.
+    fs::write(env.stubs.join("ack-closes-page"), "").unwrap();
+
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(env.log("traceway-write.log").contains("pages ack 42"));
+    assert!(env.stubs.join("acked").exists());
+    assert!(!env.log("gh.log").contains("create"));
+    assert_eq!(env.state()["handled"][HASH]["outcome"], "failed");
+    assert_eq!(env.state()["handled"][HASH]["attempts"], 1);
+    env.assert_clean();
+
+    // A later run no longer finds the page in the open list. It still owes
+    // the second attempt, because nobody else is being paged any more.
+    let no_cooldown = fs::read_to_string(&env.config)
+        .unwrap()
+        .replace("runtime:\n", "runtime:\n  retry_cooldown_minutes: 0\n");
+    fs::write(&env.config, no_cooldown).unwrap();
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        env.log("gh.log").matches("issue create").count(),
+        1,
+        "{}",
+        text(&out)
+    );
+    let state = env.state();
+    assert_eq!(state["handled"][HASH]["outcome"], "issue_opened");
+    assert_eq!(state["handled"][HASH]["attempts"], 2);
+    assert_eq!(state["retries"], serde_json::json!({}));
+    env.assert_clean();
+
+    // Finished work is not picked up a third time.
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.log("gh.log").matches("issue create").count(), 1);
+}
+
+#[test]
+fn a_second_page_for_a_failing_issue_shares_attempts_and_cooldown() {
+    let env = setup("", "");
+    // Two open pages about the same issue.
+    let pages = fs::read_to_string(env.stubs.join("pages.json")).unwrap();
+    let one = pages
+        .strip_prefix(r#"{"data":["#)
+        .and_then(|p| p.split_once(r#"],"pagination""#))
+        .map(|(page, _)| page.to_string())
+        .unwrap();
+    let two = one
+        .replacen(r#""id":42"#, r#""id":43"#, 1)
+        .replace("21:56:00Z", "21:57:00Z");
+    fs::write(
+        env.stubs.join("pages.json"),
+        format!(
+            r#"{{"data":[{one},{two}],"pagination":{{"page":1,"pageSize":100,"total":2,"totalPages":1}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    // One attempt for the issue. The second page must not start another
+    // run right away, inside the cooldown, as a fresh "attempt 1".
+    let jobs = env
+        .log("traceway.log")
+        .matches(&format!("exceptions show {HASH} --page-size 100"))
+        .count();
+    assert_eq!(jobs, 1, "{}", text(&out));
+    let state = env.state();
+    assert_eq!(state["handled"][HASH]["outcome"], "failed");
+    assert_eq!(state["handled"][HASH]["attempts"], 1);
+    assert_eq!(
+        state["handled"][HASH]["uids"],
+        serde_json::json!(["page:42"])
+    );
+
+    // After the cooldown the next attempt is the last one, whichever page
+    // it is started for.
+    let no_cooldown = fs::read_to_string(&env.config)
+        .unwrap()
+        .replace("runtime:\n", "runtime:\n  retry_cooldown_minutes: 0\n");
+    fs::write(&env.config, no_cooldown).unwrap();
+    fs::write(
+        env.stubs.join("pages.json"),
+        format!(
+            r#"{{"data":[{two}],"pagination":{{"page":1,"pageSize":100,"total":1,"totalPages":1}}}}"#
+        ),
+    )
+    .unwrap();
+    let out = env.run("crash", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.log("gh.log").matches("issue create").count(), 1);
+    let state = env.state();
+    assert_eq!(state["handled"][HASH]["outcome"], "issue_opened");
+    assert_eq!(state["handled"][HASH]["attempts"], 2);
+    env.assert_clean();
+}
+
+#[test]
 fn an_open_pull_request_for_the_same_issue_is_not_duplicated() {
     let env = setup("", "");
     fs::write(
@@ -516,6 +626,46 @@ fn an_open_pull_request_for_the_same_issue_is_not_duplicated() {
     assert_eq!(
         state["handled"][HASH]["urls"][0],
         "https://github.com/acme/demo/pull/3"
+    );
+}
+
+#[test]
+fn an_open_pull_request_in_a_second_repo_covers_the_issue() {
+    let env = setup("", "");
+    // The project spans two repos, and the earlier fix only touched the second.
+    sh(
+        &env.dir,
+        "git clone --quiet origin.git web && cd web && git config user.email sre@example.com && \
+         git config user.name 'SRE Test'",
+    );
+    let config = fs::read_to_string(&env.config).unwrap().replace(
+        "        allowed_commands: [\"cargo test\"]\n",
+        &format!(
+            "        allowed_commands: [\"cargo test\"]\n      - path: {}/web\n",
+            env.dir.display()
+        ),
+    );
+    fs::write(&env.config, config).unwrap();
+    fs::write(
+        env.stubs.join("open-prs-web.json"),
+        format!(
+            r#"[{{"url":"https://github.com/acme/web/pull/5","headRefName":"traceway-sre/fix-{HASH}-20261101000000","title":"fix: earlier"}}]"#
+        ),
+    )
+    .unwrap();
+
+    let out = env.run("fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!env.log("gh.log").contains("create"), "{}", text(&out));
+    assert!(
+        env.log("claude-prompt.txt").is_empty(),
+        "the coding tool should not have run"
+    );
+    let state = env.state();
+    assert_eq!(state["handled"][HASH]["outcome"], "covered");
+    assert_eq!(
+        state["handled"][HASH]["urls"][0],
+        "https://github.com/acme/web/pull/5"
     );
 }
 

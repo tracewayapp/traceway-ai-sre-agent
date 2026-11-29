@@ -473,6 +473,53 @@ pub async fn run(config_path: &Path, offline: bool) -> bool {
         ),
     );
 
+    r.section("Telemetry");
+    match &cfg.telemetry {
+        None => r.add(
+            Status::Note,
+            "telemetry",
+            "off. Add a `telemetry` section to see every job, its logs and the coding tool's \
+             conversation in Traceway",
+        ),
+        Some(telemetry) => {
+            match crate::telemetry::probe(telemetry).await {
+                Ok(detail) => r.add(Status::Pass, "telemetry", detail),
+                Err(err) => r.add(Status::Fail, "telemetry", format!("{err:#}")),
+            }
+            r.add(
+                Status::Note,
+                "telemetry project",
+                format!(
+                    "the token must belong to a project created with framework \"OpenTelemetry\". \
+                     An ingest token cannot read that back, so check it in the dashboard.\n\
+                     Sending as service `{}`, environment `{}`, prompts and tool output {}",
+                    telemetry.service_name,
+                    telemetry.environment,
+                    if telemetry.capture_content {
+                        "included"
+                    } else {
+                        "left out"
+                    }
+                ),
+            );
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(config_path)
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                r.add(
+                    Status::Warn,
+                    "config file mode",
+                    format!(
+                        "{} holds the telemetry token and is readable by other users. Run: \
+                         chmod 600 {}",
+                        config_path.display(),
+                        config_path.display()
+                    ),
+                );
+            }
+        }
+    }
+
     r.section("Coding tool");
     if !tool_ok {
         r.add(

@@ -117,8 +117,10 @@ Otherwise fix it.
 
 ### 6. Save evidence
 
-The job names an evidence folder. Save the proof a reviewer would ask for as files there. Use your
-file writing tool, and paste the exact command and its real output. Never invent or tidy output.
+The job names an evidence folder. Save the proof a reviewer would ask for as files there. Either
+redirect a command's output straight into a file there (`<command> > <evidence folder>/01-issue.json`)
+and name the command in the caption, or use your file writing tool and paste the exact command and
+its real output. Never invent or tidy output.
 
 Good evidence:
 

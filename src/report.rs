@@ -14,6 +14,9 @@ use crate::traceway::sources::Notification;
 const FIELD_LIMIT: usize = 12_000;
 const STACK_LIMIT: usize = 5_000;
 const EVIDENCE_FILE_LIMIT: usize = 8_000;
+/// Room kept free for the line that names the evidence files left out. A
+/// job hands over at most 20 files, each named with up to 80 characters.
+const LEFT_OUT_NOTE_ROOM: usize = 2_000;
 
 /// What the daemon read from Traceway about a notification before the
 /// coding tool ran.
@@ -168,14 +171,50 @@ fn truncated(text: &str, max: usize) -> String {
     }
 }
 
+/// The closing line for a code fence that `text` opens and never closes.
+fn open_fence(text: &str) -> Option<String> {
+    let mut open: Option<(char, usize, &str)> = None;
+    for full in text.lines() {
+        let line = full.trim_start();
+        let Some(marker) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let len = line.chars().take_while(|c| *c == marker).count();
+        if len < 3 {
+            continue;
+        }
+        let rest = &line[len..];
+        match open {
+            // "```code```" on one line is a code span, not a fence.
+            None if marker == '`' && rest.contains('`') => {}
+            None => open = Some((marker, len, &full[..full.len() - line.len()])),
+            // Only a bare fence of the same kind, at least as long, closes it.
+            Some((m, l, _)) if m == marker && len >= l && rest.trim().is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
+    // Indented like its opening line, so a fence inside a list item is
+    // closed inside that item.
+    open.map(|(marker, len, indent)| format!("{indent}{}", marker.to_string().repeat(len)))
+}
+
 /// A Markdown field written by the coding tool, or a placeholder.
 fn field(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
-        "_Not provided._".to_string()
-    } else {
-        truncated(text, FIELD_LIMIT)
+        return "_Not provided._".to_string();
     }
+    // A fence that is cut off by the limit, or that the tool never closed,
+    // would turn every section after this one into a code block.
+    let cut = head(text, FIELD_LIMIT).trim_end();
+    let mut out = cut.to_string();
+    if let Some(fence) = open_fence(cut) {
+        out.push_str(&format!("\n{fence}"));
+    }
+    if cut.len() < text.len() {
+        out.push_str("\n\n[... truncated to fit ...]");
+    }
+    out
 }
 
 fn link_ok(url: &str) -> bool {
@@ -765,7 +804,11 @@ pub fn render(input: &ReportInput) -> String {
         let mut left_out = Vec::new();
         for item in input.evidence {
             let block = evidence_block(item);
-            let used = head_part.len() + evidence_part.len() + tail_part.len() + block.len() + 400;
+            let used = head_part.len()
+                + evidence_part.len()
+                + tail_part.len()
+                + block.len()
+                + LEFT_OUT_NOTE_ROOM;
             if used > input.limit {
                 left_out.push(match item {
                     Evidence::Text { name, .. } | Evidence::Image { name, .. } => {
@@ -1044,6 +1087,81 @@ mod tests {
         assert!(body.contains("Left out to stay under the size limit"));
         assert!(body.contains("`11.txt`"));
         assert!(body.contains("## Run details"));
+    }
+
+    #[test]
+    fn the_left_out_note_fits_under_the_limit_too() {
+        let (n, facts, report, run) = sample();
+        let item = |i: usize, size: usize| Evidence::Text {
+            caption: format!("item {i}"),
+            name: format!("{i:02}-{}.txt", "n".repeat(70)),
+            content: "x".repeat(size),
+        };
+        let mut evidence = vec![item(0, 3_000)];
+        let render_with = |evidence: &[Evidence], limit: usize| {
+            render(&ReportInput {
+                kind: Kind::PullRequest,
+                notification: &n,
+                project_name: "P",
+                server_url: "https://t",
+                facts: &facts,
+                report: &report,
+                run: &run,
+                evidence,
+                diff_stat: "",
+                limit,
+            })
+        };
+        // Room for the first file and a little more, but not for the list
+        // of the nineteen long names that do not fit.
+        let limit = render_with(&evidence, 1_000_000).len() + 1_000;
+        evidence.extend((1..20).map(|i| item(i, 7_000)));
+        let body = render_with(&evidence, limit);
+        assert!(body.len() <= limit);
+        assert!(body.contains("Left out to stay under the size limit"));
+        // Running out of room for evidence must not cut the analysis.
+        assert!(!body.contains("the report was cut"), "{body}");
+        assert!(body.contains("## Verification"));
+    }
+
+    #[test]
+    fn a_field_cannot_leave_a_code_fence_open() {
+        let (n, facts, mut report, run) = sample();
+        // Cut off by the field limit in the middle of a code block.
+        report.root_cause = format!("The loop:\n\n```go\n{}```\n", "x := 1\n".repeat(3_000));
+        // Never closed by the coding tool.
+        report.reasoning = "Checked:\n\n~~~\ngo test ./...".into();
+        let body = render(&ReportInput {
+            kind: Kind::PullRequest,
+            notification: &n,
+            project_name: "P",
+            server_url: "https://t",
+            facts: &facts,
+            report: &report,
+            run: &run,
+            evidence: &[],
+            diff_stat: "",
+            limit: 60_000,
+        });
+        let section = |from: &str, to: &str| {
+            let start = body.find(from).unwrap();
+            let end = body.find(to).unwrap();
+            body[start..end].to_string()
+        };
+        let cause = section("## Root cause analysis", "## Reasoning");
+        assert_eq!(cause.matches("```").count(), 2, "fence left open");
+        assert!(cause.contains("truncated to fit"));
+        let reasoning = section("## Reasoning", "## The fix");
+        assert_eq!(reasoning.matches("~~~").count(), 2, "fence left open");
+
+        assert_eq!(open_fence("a\n```go\nx\n```\nb"), None);
+        assert_eq!(open_fence("````md\n```\nx\n```"), Some("````".into()));
+        assert_eq!(
+            open_fence("1. step\n   ```sh\n   ls"),
+            Some("   ```".into())
+        );
+        assert_eq!(open_fence("```inline``` is a code span"), None);
+        assert_eq!(field("done\n\n```\nok\n```"), "done\n\n```\nok\n```");
     }
 
     #[test]

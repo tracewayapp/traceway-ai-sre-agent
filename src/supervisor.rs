@@ -70,6 +70,13 @@ pub async fn supervise(config_path: &Path, verbose: bool) -> Result<i32> {
             status = child.wait() => {
                 let status = status?;
                 let code = status.code();
+                // Anything but a clean exit becomes an Issue in Traceway.
+                crate::telemetry::worker_exited(
+                    pid,
+                    code,
+                    std::os::unix::process::ExitStatusExt::signal(&status),
+                    started.elapsed(),
+                );
                 if code == Some(EXIT_CONFIG) {
                     error!("the worker cannot start with this configuration. Not restarting");
                     return Ok(EXIT_CONFIG);

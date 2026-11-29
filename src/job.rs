@@ -17,6 +17,7 @@ use crate::forge::{Forge, IssueRequest, PrRequest, branch_name};
 use crate::git;
 use crate::report::{self, Evidence, Facts, Kind, ReportInput, RunDetails};
 use crate::state::{ActiveJob, ActiveWorktree, Outcome, StateStore};
+use crate::telemetry;
 use crate::traceway::sources::{AckOutcome, Notification, NotificationSource};
 use crate::traceway::{Traceway, as_tw_error};
 
@@ -115,8 +116,10 @@ pub async fn acknowledge(source: &dyn NotificationSource, n: &Notification) -> S
             "acknowledged by the SRE agent".to_string()
         }
         Ok(AckOutcome::AlreadyHandled) => {
-            info!(uid = %n.uid, "already acknowledged or resolved by someone else");
-            "already acknowledged or resolved by someone else".to_string()
+            // Not "by someone else": on a retry it was this agent's own
+            // acknowledgement on the first pickup.
+            info!(uid = %n.uid, "already acknowledged or resolved");
+            "already acknowledged or resolved".to_string()
         }
         Ok(AckOutcome::NotSupported) => String::new(),
         Err(err) => {
@@ -167,9 +170,33 @@ blocked() {{
   echo '{{"error":"blocked","message":"this command is not available inside an SRE agent job","exit_code":2}}' >&2
   exit 2
 }}
-case "$1" in
+# The CLI accepts its global flags before the command, so the command is
+# the first word that is neither a flag nor the value of one.
+cmd=
+sub=
+skip=
+for arg in "$@"; do
+  if [ -n "$skip" ]; then
+    skip=
+    continue
+  fi
+  case "$arg" in
+    # After `--` the pinned flags below would count as plain arguments.
+    --) blocked ;;
+    --profile|--project|--output|-o|--fields) skip=1 ;;
+    -*) ;;
+    *)
+      if [ -z "$cmd" ]; then
+        cmd=$arg
+      elif [ -z "$sub" ]; then
+        sub=$arg
+      fi
+      ;;
+  esac
+done
+case "$cmd" in
   login|logout|profiles|mcp|setup|tokens) blocked ;;
-  projects) [ "$2" = "list" ] || blocked ;;
+  projects) [ "$sub" = "list" ] || blocked ;;
 esac
 exec {} "$@" --profile {} --project {}
 "#,
@@ -331,6 +358,25 @@ pub async fn cleanup_job(state: &StateStore, job_id: &str) {
     }
 }
 
+/// Tell telemetry about the jobs an earlier worker never finished: it died
+/// or was killed in the middle of them, so their own traces have no end.
+pub fn report_interrupted(state: &StateStore) {
+    for (id, job) in state.read(|s| s.active_jobs.clone()) {
+        telemetry::job_interrupted(&id, &job.key, job.started_at);
+    }
+}
+
+/// True when a file the tool changed holds the telemetry token.
+fn carries_telemetry_token(path: &Path) -> bool {
+    const MAX_SCANNED: u64 = 32 * 1024 * 1024;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SCANNED => std::fs::read(path)
+            .map(|bytes| telemetry::contains_secret(&bytes))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Clean up after jobs that were running when the daemon last died.
 pub async fn sweep_leftovers(state: &StateStore) -> usize {
     let ids: Vec<String> = state.read(|s| s.active_jobs.keys().cloned().collect());
@@ -348,7 +394,27 @@ pub async fn run_job(
     n: &Notification,
     attempt: u32,
 ) -> JobOutcome {
+    // One trace per job. The job runs inside it, so its log lines carry the
+    // trace id and its subprocesses become child spans.
     let started = Utc::now();
+    let job_id = format!("{}-{}", n.key, started.format("%Y%m%d%H%M%S"));
+    let trace = telemetry::start_job(ctx, project, n, &job_id, attempt);
+    trace
+        .run(run_job_traced(
+            ctx, project, source, n, attempt, started, &trace,
+        ))
+        .await
+}
+
+async fn run_job_traced(
+    ctx: &JobCtx,
+    project: &ResolvedProject,
+    source: &dyn NotificationSource,
+    n: &Notification,
+    attempt: u32,
+    started: DateTime<Utc>,
+    trace: &telemetry::JobScope,
+) -> JobOutcome {
     let stamp = started.format("%Y%m%d%H%M%S").to_string();
     let job_id = format!("{}-{stamp}", n.key);
     let job_dir = ctx.cfg.runtime.work_dir.join(&job_id);
@@ -367,7 +433,11 @@ pub async fn run_job(
         started,
     )
     .await;
+    if let Err(err) = &result {
+        trace.fail(err);
+    }
 
+    trace.phase("cleanup");
     let failed = result.is_err();
     if failed && ctx.cfg.runtime.keep_failed_worktrees {
         warn!(job = %job_id, "keeping {} for inspection", job_dir.display());
@@ -381,10 +451,17 @@ pub async fn run_job(
     match result {
         Ok(outcome) => {
             info!(job = %job_id, outcome = ?outcome.outcome, urls = ?outcome.urls, "job finished");
+            trace.set("sre.job.urls", outcome.urls.join(" "));
+            trace.finish(if outcome.outcome == Outcome::PrOpened {
+                "pr"
+            } else {
+                "issue"
+            });
             outcome
         }
         Err(err) => {
             warn!(job = %job_id, "job failed: {err:#}");
+            trace.finish("failed");
             JobOutcome {
                 outcome: Outcome::Failed,
                 urls: Vec::new(),
@@ -407,13 +484,23 @@ async fn run_inner(
     started: DateTime<Utc>,
 ) -> Result<JobOutcome> {
     let cfg = &ctx.cfg;
+    telemetry::phase("collect_facts");
     let facts = collect_facts(&ctx.tw, n).await;
 
     let mut pickup_ack = String::new();
     if cfg.traceway.acknowledge == AckMode::OnPickup {
+        if n.source == SourceKind::Pages {
+            // Once acknowledged, the page is no longer in the open list the
+            // source polls. Remember it first, so a job that fails or is
+            // interrupted after this point is still picked up again.
+            ctx.state.update(|s| {
+                s.retries.insert(n.uid.clone(), n.clone());
+            })?;
+        }
         pickup_ack = acknowledge(source, n).await;
     }
 
+    telemetry::phase("worktree");
     std::fs::create_dir_all(job_dir)
         .with_context(|| format!("cannot create job folder {}", job_dir.display()))?;
     register_active(ctx, job_id, &n.key, job_dir)?;
@@ -473,18 +560,23 @@ async fn run_inner(
         sandbox_writable: vec![traceway_state_dir()],
     };
 
+    telemetry::phase("agent_run");
     info!(job = %job_id, tool = cfg.agent.tool.label(), "running the coding tool");
     let (run, agent_error) = match ctx.agent.run(&request).await {
         Ok(run) if run.report.key.trim() == n.key => (Some(run), None),
-        Ok(run) => (
-            None,
-            Some(format!(
+        Ok(run) => {
+            let reason = format!(
                 "the report was for key `{}` but the job was `{}`",
                 report::one_line(&run.report.key, 60),
                 n.key
-            )),
-        ),
-        Err(err) => (None, Some(format!("{err:#}"))),
+            );
+            telemetry::agent_rejected("CodingToolWrongKey", &reason);
+            (None, Some(reason))
+        }
+        Err(err) => {
+            telemetry::agent_failed(&err);
+            (None, Some(format!("{err:#}")))
+        }
     };
 
     let mut notes: Vec<String> = Vec::new();
@@ -518,6 +610,30 @@ async fn run_inner(
                 session = session_id.as_deref().unwrap_or("n/a"),
                 "the coding tool finished"
             );
+            telemetry::job_attr("sre.agent.status", report.status.clone());
+            telemetry::job_attr("sre.agent.confidence", report.confidence.clone());
+            telemetry::job_attr("sre.agent.denied_commands", denied_commands.len() as i64);
+            // What the tool tried to run is content, like its tool calls.
+            if !denied_commands.is_empty() && telemetry::captures_content() {
+                let shown: Vec<String> = denied_commands
+                    .iter()
+                    .take(10)
+                    .map(|c| report::one_line(c, 120))
+                    .collect();
+                telemetry::job_attr(
+                    "sre.agent.denied_commands.list",
+                    telemetry::redact(&shown.join(" | ")).into_owned(),
+                );
+            }
+            if let Some(cost) = cost_usd {
+                telemetry::job_attr("sre.agent.cost_usd", cost);
+            }
+            if let Some(turns) = turns {
+                telemetry::job_attr("sre.agent.turns", turns as i64);
+            }
+            if let Some(session) = &session_id {
+                telemetry::job_attr("sre.agent.session_id", session.clone());
+            }
             (report, cost_usd, turns)
         }
         (None, Some(reason)) => {
@@ -533,7 +649,11 @@ async fn run_inner(
         }
         (None, None) => unreachable!("a run or an error is always present"),
     };
+    // The tool can read files, the config with the telemetry token included.
+    // Nothing it wrote may carry the token into a commit, a PR or an issue.
+    agent_report.redact();
 
+    telemetry::phase("validate");
     // Which repos did the tool actually change?
     let mut changed: Vec<(&Worktree, Vec<String>)> = Vec::new();
     for wt in &worktrees {
@@ -544,7 +664,34 @@ async fn run_inner(
     }
 
     let mut fixed = agent_report.is_fixed();
-    if fixed && changed.is_empty() {
+    // The tool can read the config file. A change that carries the telemetry
+    // token is thrown away, never committed or pushed.
+    let leaked: Vec<String> = changed
+        .iter()
+        .flat_map(|(wt, files)| {
+            files
+                .iter()
+                .filter(|file| carries_telemetry_token(&wt.path.join(file)))
+                .map(|file| format!("`{}`", report::one_line(file, 120).replace('`', "'")))
+        })
+        .collect();
+    if !leaked.is_empty() {
+        let reason = format!(
+            "The coding tool wrote this agent's telemetry token into {}, so its changes were \
+             discarded instead of published.",
+            leaked.join(", ")
+        );
+        telemetry::agent_rejected("CodingToolLeakedToken", &reason);
+        warn!(job = %job_id, "{reason}");
+        for (wt, _) in &changed {
+            git::discard_changes(&wt.path).await?;
+        }
+        changed.clear();
+        fixed = false;
+        agent_report.status = "not_fixed".into();
+        let claim = std::mem::take(&mut agent_report.why_not_fixed);
+        agent_report.why_not_fixed = format!("{reason}\n\n{claim}").trim().to_string();
+    } else if fixed && changed.is_empty() {
         fixed = false;
         agent_report.status = "not_fixed".into();
         let claim = std::mem::take(&mut agent_report.why_not_fixed);
@@ -577,6 +724,12 @@ async fn run_inner(
         ack_note = format!("{pickup_ack} (on pickup)");
     }
 
+    telemetry::phase("publish");
+    telemetry::job_attr("sre.job.fixed", fixed);
+    telemetry::job_attr(
+        "sre.job.changed_files",
+        changed.iter().map(|(_, files)| files.len()).sum::<usize>() as i64,
+    );
     // Images need a public home before the body can embed them.
     if !images.is_empty() && cfg.forge.evidence_images == EvidenceImages::AssetsBranch {
         let target = changed.first().map(|(wt, _)| *wt).unwrap_or(primary);
@@ -652,7 +805,7 @@ async fn run_inner(
                         branch: wt.branch.clone(),
                         base: wt.repo.base_branch.clone(),
                         title: title.clone(),
-                        body,
+                        body: telemetry::redact(&body).into_owned(),
                         draft: cfg.forge.draft_prs,
                         labels: cfg.forge.labels.clone(),
                         reviewers: cfg.forge.reviewers.clone(),
@@ -681,7 +834,7 @@ async fn run_inner(
                 &primary.repo.path,
                 &IssueRequest {
                     title,
-                    body,
+                    body: telemetry::redact(&body).into_owned(),
                     labels: cfg.forge.labels.clone(),
                 },
             )
@@ -691,6 +844,7 @@ async fn run_inner(
     }
 
     if ack_after {
+        telemetry::phase("acknowledge");
         acknowledge(source, n).await;
     }
 
@@ -782,6 +936,52 @@ mod tests {
         }
         let out = Cmd::new(&shim)
             .args(["projects", "list"])
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
+    }
+
+    #[tokio::test]
+    async fn shim_cannot_be_dodged_with_leading_flags_or_a_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-traceway");
+        std::fs::write(&real, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.path().join("bin");
+        write_shim(&bin, &real, "prod", "proj-1").unwrap();
+        let shim = bin.join("traceway");
+
+        // The CLI takes its global flags before the command too, so the
+        // command is not always the first argument.
+        for blocked in [
+            vec!["-o", "json", "logout"],
+            vec!["--yes", "login"],
+            vec!["--profile", "other", "profiles", "use", "other"],
+            vec!["--output=json", "mcp"],
+            vec!["--project", "x", "projects", "-o", "json", "use", "x"],
+            // `--` ends flag parsing, which would turn the pinned flags
+            // into plain arguments and let the tool's own flags win.
+            vec!["exceptions", "list", "--project", "other", "--"],
+        ] {
+            let out = Cmd::new(&shim).args(&blocked).run().await.unwrap();
+            assert_eq!(out.code, 2, "{blocked:?} should be blocked");
+            assert!(out.stderr.contains("not available"));
+        }
+
+        let out = Cmd::new(&shim)
+            .args(["-o", "json", "projects", "--fields", "id", "list"])
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(
+            out.stdout.trim(),
+            "-o json projects --fields id list --profile prod --project proj-1"
+        );
+        // A flag value that happens to be a blocked word is not a command.
+        let out = Cmd::new(&shim)
+            .args(["exceptions", "list", "--search", "login"])
             .run()
             .await
             .unwrap();

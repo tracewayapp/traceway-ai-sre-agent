@@ -143,6 +143,16 @@ pub fn build(input: &PromptInput) -> String {
              log`, `git show`, `git blame`, `git status`, `rg`, `grep`, `ls`, `head`, `tail`, \
              `wc`. A command outside that list is refused, so do not retry it.\n\n",
         );
+        p.push_str(&format!(
+            "A command line that chains several commands (`;`, `&&`, `|`) is refused as a whole \
+             when one part of it is not allowed. So run allowed commands on their own, and never \
+             in one call with something you are unsure about. Change files only with your file \
+             editing tools: editing through the shell (`python - <<EOF`, `python -c`, `sed -i`, \
+             `tee`) is refused. To keep the output of an allowed command as evidence, redirect \
+             it into the evidence folder by its absolute path, like this: `traceway exceptions \
+             show <hash> -o json > {}/01-issue.json`.\n\n",
+            input.evidence_dir.display()
+        ));
     } else {
         p.push_str(
             "You may run the build and test commands the repository documents. Do not install \
@@ -209,6 +219,9 @@ mod tests {
         assert!(text.contains("- occurred at: 2026-11-25T21:55:32Z"));
         assert!(text.contains("- occurrence id: 0b7e7d0c-1111-2222-3333-444455556666"));
         assert!(text.contains("`go test ./...`"));
+        // Restricted mode says how a chained command fails and how to save output.
+        assert!(text.contains("is refused as a whole"));
+        assert!(text.contains("-o json > /job/evidence/01-issue.json"));
         assert!(text.contains("traceway-sre:fix"));
         assert!(text.contains(
             "https://cloud.tracewayapp.com/issues/927eb0316311e138?projectId=6c26de62-38ad-41bb-8012-74f212d2b7c1"

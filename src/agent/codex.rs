@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
-    AgentRequest, AgentRun, CodingAgent, SCRUBBED_ENV, parse_report, path_with_prefix,
-    report_schema, save_log, timeout,
+    AgentFailure, AgentRequest, AgentRun, CodingAgent, FailureKind, SCRUBBED_ENV, parse_report,
+    path_with_prefix, report_schema, save_log, timeout,
 };
 use crate::config::{AgentConfig, PermissionMode};
 use crate::exec::{Cmd, tail};
@@ -113,6 +113,12 @@ impl CodingAgent for Codex {
         for dir in request.extra_dirs.iter().chain(&request.sandbox_writable) {
             cmd = cmd.arg("--add-dir").arg(dir);
         }
+        // With telemetry on, Codex prints its events as JSON lines and the
+        // recorder turns them into spans. The report still comes from `-o`.
+        let recorder = crate::telemetry::codex_recorder(&request.prompt);
+        if let Some(recorder) = &recorder {
+            cmd = cmd.arg("--json").on_stdout_line(recorder.sink());
+        }
         cmd = cmd.args(&self.cfg.extra_args);
         cmd = cmd
             .cwd(&request.cwd)
@@ -125,25 +131,54 @@ impl CodingAgent for Codex {
         }
 
         let display = cmd.display();
-        let out = cmd.run().await?;
-        save_log(&request.log_path, &display, &out.stdout, &out.stderr);
+        let result = match cmd.run().await {
+            Ok(out) => {
+                save_log(&request.log_path, &display, &out.stdout, &out.stderr);
+                self.read_result(&out, &last_path)
+            }
+            Err(err) => Err(err),
+        };
+        // A run that timed out or crashed is still exported, with the reason.
+        if let Some(recorder) = &recorder {
+            recorder.finish(result.as_ref().err().map(crate::telemetry::run_failure));
+        }
+        result
+    }
+}
 
+impl Codex {
+    /// Turn the finished process into a report, or into the reason there is
+    /// none.
+    fn read_result(
+        &self,
+        out: &crate::exec::Output,
+        last_path: &std::path::Path,
+    ) -> Result<AgentRun> {
         if out.timed_out {
-            bail!(
-                "Codex did not finish within {} minutes",
-                self.cfg.timeout_minutes
-            );
+            return Err(AgentFailure::error(
+                FailureKind::Timeout,
+                format!(
+                    "Codex did not finish within {} minutes",
+                    self.cfg.timeout_minutes
+                ),
+                out,
+            ));
         }
-        let last = std::fs::read_to_string(&last_path).unwrap_or_default();
+        let last = std::fs::read_to_string(last_path).unwrap_or_default();
         if out.code != 0 && last.trim().is_empty() {
-            bail!(
-                "Codex exited with {}: {}",
-                out.code,
-                tail(out.stderr.trim(), 600)
-            );
+            return Err(AgentFailure::error(
+                FailureKind::Crashed,
+                format!(
+                    "Codex exited with {}: {}",
+                    out.code,
+                    tail(out.stderr.trim(), 600)
+                ),
+                out,
+            ));
         }
-        let report =
-            parse_report(&Value::String(last)).context("Codex finished without a usable report")?;
+        let report = parse_report(&Value::String(last))
+            .context("Codex finished without a usable report")
+            .map_err(|err| AgentFailure::error(FailureKind::BadReport, format!("{err:#}"), out))?;
         Ok(AgentRun {
             report,
             cost_usd: None,

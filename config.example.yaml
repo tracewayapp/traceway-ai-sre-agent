@@ -166,3 +166,32 @@ runtime:
 
   # Keep the worktree of a failed job for inspection instead of deleting it.
   keep_failed_worktrees: false
+
+# Optional. Send the agent's own telemetry to Traceway over OpenTelemetry:
+# every job as a trace, the daemon's log lines, failures and crashes as
+# issues, and the coding tool's conversation as AI traces. Leave the section
+# out to send nothing. With it, the coding tool is run with its event stream
+# on (Claude Code: --output-format stream-json, Codex: --json).
+# telemetry:
+#   # required. Base URL of the Traceway instance that receives the data.
+#   # It can be the instance the agent watches, or another one.
+#   url: https://cloud.tracewayapp.com
+#
+#   # required. Token of a Traceway project created with the framework
+#   # "OpenTelemetry", from its Connection page. Give the agent a project of
+#   # its own. With the token of a browser or mobile project the data is
+#   # stored but no task, AI trace or conversation is shown.
+#   # The token is a secret: chmod 600 this file.
+#   token: your-project-token
+#
+#   # Shown as the server name in Traceway.
+#   service_name: traceway-sre-agent
+#
+#   # Sent as deployment.environment.name.
+#   environment: production
+#
+#   # true:  prompts, model answers, tool arguments and tool results are
+#   #        sent, so a job can be read as a chat in Traceway. They can hold
+#   #        source code and production data the tool looked at.
+#   # false: only names, timings, token counts and costs are sent.
+#   capture_content: true

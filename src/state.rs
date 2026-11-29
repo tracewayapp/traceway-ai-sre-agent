@@ -12,6 +12,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::traceway::sources::Notification;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -71,6 +73,12 @@ pub struct State {
     /// belongs to a run that died and gets swept.
     #[serde(default)]
     pub active_jobs: BTreeMap<String, ActiveJob>,
+    /// Notification uid to the notification, for work that is not finished
+    /// and that its source may never return again: a page acknowledged on
+    /// pickup is no longer open, and an alert firing ages out of the
+    /// lookback window. The daemon adds these back to every poll.
+    #[serde(default)]
+    pub retries: BTreeMap<String, Notification>,
 }
 
 pub struct StateStore {
@@ -133,6 +141,8 @@ impl StateStore {
         self.update(|s| {
             let before = s.handled.len();
             s.handled.retain(|_, r| r.last_attempt >= cutoff);
+            s.retries
+                .retain(|_, r| r.created_at.is_none_or(|t| t >= cutoff));
             before - s.handled.len()
         })
     }

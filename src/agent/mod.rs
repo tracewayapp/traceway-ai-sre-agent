@@ -26,6 +26,12 @@ pub const SCRUBBED_ENV: &[&str] = &[
     "GITHUB_ENTERPRISE_TOKEN",
     "TRACEWAY_TOKEN",
     "TRACEWAY_ASSUME_YES",
+    // The daemon's own telemetry credentials are in its config file, never
+    // in the environment. An operator's exporter variables stay out too.
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
 ];
 
 #[derive(Debug, Clone)]
@@ -81,6 +87,30 @@ impl AgentReport {
         self.status.trim().eq_ignore_ascii_case("fixed")
     }
 
+    /// Remove the telemetry token from every field, in case the tool read
+    /// the config file and quoted it.
+    pub fn redact(&mut self) {
+        for field in [
+            &mut self.title,
+            &mut self.summary,
+            &mut self.root_cause,
+            &mut self.reasoning,
+            &mut self.fix_summary,
+            &mut self.verification,
+            &mut self.why_not_fixed,
+            &mut self.next_steps,
+        ] {
+            if let std::borrow::Cow::Owned(clean) = crate::telemetry::redact(field) {
+                *field = clean;
+            }
+        }
+        for item in &mut self.evidence {
+            if let std::borrow::Cow::Owned(clean) = crate::telemetry::redact(&item.caption) {
+                item.caption = clean;
+            }
+        }
+    }
+
     /// A report for a run that never produced one of its own.
     pub fn agent_failed(key: &str, title: &str, reason: &str) -> AgentReport {
         AgentReport {
@@ -100,6 +130,72 @@ impl AgentReport {
         }
     }
 }
+
+/// Why a coding tool run produced no usable report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// Ran into `agent.timeout_minutes`.
+    Timeout,
+    /// Exited without a result, usually non-zero.
+    Crashed,
+    /// Stopped itself: an API error, the turn limit, a refusal.
+    StoppedEarly,
+    /// Stopped by `agent.max_budget_usd`.
+    BudgetExceeded,
+    /// Finished, but the report is missing or does not parse.
+    BadReport,
+}
+
+impl FailureKind {
+    /// The name the failure is filed under in telemetry.
+    pub fn exception_type(&self) -> &'static str {
+        match self {
+            FailureKind::Timeout => "CodingToolTimeout",
+            FailureKind::Crashed => "CodingToolCrashed",
+            FailureKind::StoppedEarly => "CodingToolStoppedEarly",
+            FailureKind::BudgetExceeded => "CodingToolBudgetExceeded",
+            FailureKind::BadReport => "CodingToolBadReport",
+        }
+    }
+}
+
+/// A failed run, as the error inside the `anyhow::Error` that `run`
+/// returns. It prints as its message alone, so reports read as before.
+#[derive(Debug, Clone)]
+pub struct AgentFailure {
+    pub kind: FailureKind,
+    pub message: String,
+    pub stderr_tail: String,
+    pub exit_code: Option<i32>,
+}
+
+impl AgentFailure {
+    /// The failure as the error `CodingAgent::run` returns.
+    pub fn error(
+        kind: FailureKind,
+        message: impl Into<String>,
+        out: &crate::exec::Output,
+    ) -> anyhow::Error {
+        // The message ends up in log lines, the state file and reports. The
+        // tool can read files, so its output may quote the telemetry token.
+        AgentFailure {
+            kind,
+            message: crate::telemetry::redact(&message.into()).into_owned(),
+            stderr_tail: crate::telemetry::redact(crate::exec::tail(out.stderr.trim(), 2000))
+                .into_owned(),
+            exit_code: (!out.timed_out).then_some(out.code),
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for AgentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AgentFailure {}
 
 #[derive(Debug, Clone)]
 pub struct AgentRun {
@@ -214,7 +310,9 @@ pub fn save_log(path: &std::path::Path, command: &str, stdout: &str, stderr: &st
         let _ = std::fs::create_dir_all(parent);
     }
     let text = format!("$ {command}\n\n--- stdout ---\n{stdout}\n\n--- stderr ---\n{stderr}\n");
-    if let Err(err) = std::fs::write(path, text) {
+    // The tool can read files, the config with the telemetry token included.
+    let text = crate::telemetry::redact(&text);
+    if let Err(err) = std::fs::write(path, text.as_bytes()) {
         tracing::warn!("could not write agent log {}: {err}", path.display());
     }
 }
@@ -270,6 +368,22 @@ mod tests {
         assert!(parse_report(&Value::Null).is_err());
         assert!(parse_report(&Value::String("I could not do it".into())).is_err());
         assert!(parse_report(&json!({"key": "abc"})).is_err());
+    }
+
+    #[test]
+    fn a_failure_prints_as_its_message_and_keeps_its_kind() {
+        let out = crate::exec::Output {
+            code: 1,
+            stdout: String::new(),
+            stderr: "boom\n".into(),
+            timed_out: false,
+        };
+        let err = AgentFailure::error(FailureKind::Crashed, "Claude Code exited with 1", &out);
+        assert_eq!(format!("{err:#}"), "Claude Code exited with 1");
+        let failure = err.downcast_ref::<AgentFailure>().unwrap();
+        assert_eq!(failure.kind.exception_type(), "CodingToolCrashed");
+        assert_eq!(failure.stderr_tail, "boom");
+        assert_eq!(failure.exit_code, Some(1));
     }
 
     #[test]

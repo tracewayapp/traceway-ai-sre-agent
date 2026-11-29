@@ -38,8 +38,10 @@ pub async fn remote_url(repo: &Path, remote: &str) -> Result<String> {
 }
 
 pub async fn remote_branch_exists(repo: &Path, remote: &str, branch: &str) -> Result<bool> {
+    // The full ref name. A bare `main` would also match `release/main`.
+    let full = format!("refs/heads/{branch}");
     let out = git(repo)
-        .args(["ls-remote", "--exit-code", "--heads", remote, branch])
+        .args(["ls-remote", "--exit-code", "--heads", remote, &full])
         .timeout(NETWORK_TIMEOUT)
         .run()
         .await?;
@@ -259,6 +261,30 @@ mod tests {
             "broken\n"
         );
         assert!(bare.exists());
+    }
+
+    #[tokio::test]
+    async fn remote_branch_check_matches_the_whole_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _) = testutil::repo_with_remote(dir.path()).await;
+        run(
+            &repo,
+            &["push", "--quiet", "origin", "main:refs/heads/team/staging"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            remote_branch_exists(&repo, "origin", "team/staging")
+                .await
+                .unwrap()
+        );
+        // `git ls-remote` matches a bare name against the tail of every
+        // ref, so `staging` alone would also find `team/staging`.
+        assert!(
+            !remote_branch_exists(&repo, "origin", "staging")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

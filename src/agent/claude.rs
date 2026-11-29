@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
-    AgentRequest, AgentRun, CodingAgent, SCRUBBED_ENV, parse_report, path_with_prefix,
-    report_schema, save_log, timeout,
+    AgentFailure, AgentRequest, AgentRun, CodingAgent, FailureKind, SCRUBBED_ENV, parse_report,
+    path_with_prefix, report_schema, save_log, timeout,
 };
 use crate::config::{AgentConfig, PermissionMode};
 use crate::exec::{Cmd, head, tail};
@@ -42,16 +42,30 @@ const READ_COMMANDS: &[&str] = &[
     "wc",
 ];
 
+/// Stream flags that newer Claude Code versions have and that make the
+/// recorded conversation exact. Each is passed only when `--help` lists it.
+const OPTIONAL_STREAM_FLAGS: &[&str] = &[
+    // Exact output tokens, stop reason and timing per model call.
+    "--include-partial-messages",
+    // What sub-agents say, not only which tools they call.
+    "--forward-subagent-text",
+];
+
 pub struct ClaudeCode {
     cfg: AgentConfig,
+    /// The optional stream flags this binary knows, looked up once.
+    stream_flags: tokio::sync::OnceCell<Vec<&'static str>>,
 }
 
 impl ClaudeCode {
     pub fn new(cfg: &AgentConfig) -> Self {
-        ClaudeCode { cfg: cfg.clone() }
+        ClaudeCode {
+            cfg: cfg.clone(),
+            stream_flags: tokio::sync::OnceCell::new(),
+        }
     }
 
-    fn base(&self) -> Cmd {
+    fn base(&self, output_format: &str) -> Cmd {
         let mut cmd = Cmd::new(self.cfg.binary()).arg("-p");
         if let Some(model) = &self.cfg.model {
             cmd = cmd.args(["--model", model]);
@@ -59,7 +73,26 @@ impl ClaudeCode {
         if let Some(effort) = &self.cfg.effort {
             cmd = cmd.args(["--effort", effort]);
         }
-        cmd.args(["--output-format", "json"])
+        cmd.args(["--output-format", output_format])
+    }
+
+    async fn stream_flags(&self) -> &[&'static str] {
+        self.stream_flags
+            .get_or_init(|| async {
+                let help = Cmd::new(self.cfg.binary())
+                    .arg("--help")
+                    .timeout(Duration::from_secs(30))
+                    .run()
+                    .await
+                    .map(|out| out.stdout)
+                    .unwrap_or_default();
+                OPTIONAL_STREAM_FLAGS
+                    .iter()
+                    .copied()
+                    .filter(|flag| help.contains(flag))
+                    .collect()
+            })
+            .await
     }
 }
 
@@ -95,7 +128,16 @@ pub fn allowed_tools(allowed_commands: &[String], extra: &[String]) -> Vec<Strin
 /// Find the final result message. Depending on the version, `--output-format
 /// json` prints one object or an array of all messages.
 fn result_message(stdout: &str) -> Option<Value> {
-    let value: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) else {
+        // `--output-format stream-json` prints one message per line. A run
+        // can hold several results (a background sub-agent reporting back
+        // starts another turn), and the last one is the answer.
+        return stdout
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("result"));
+    };
     match value {
         Value::Array(items) => items
             .into_iter()
@@ -148,7 +190,7 @@ impl CodingAgent for ClaudeCode {
 
     async fn smoke_test(&self) -> Result<String> {
         let out = self
-            .base()
+            .base("json")
             .arg("--no-session-persistence")
             .stdin("Reply with the single word: ok")
             .timeout(Duration::from_secs(180))
@@ -184,8 +226,18 @@ impl CodingAgent for ClaudeCode {
     }
 
     async fn run(&self, request: &AgentRequest) -> Result<AgentRun> {
-        let mut cmd = self
-            .base()
+        // With telemetry on, the tool prints every message as it happens
+        // and the recorder turns the stream into spans. Without it, nothing
+        // changes: one JSON result at the end.
+        let recorder = crate::telemetry::claude_recorder(&request.prompt);
+        let mut cmd = if recorder.is_some() {
+            self.base("stream-json")
+                .arg("--verbose")
+                .args(self.stream_flags().await)
+        } else {
+            self.base("json")
+        };
+        cmd = cmd
             .args(["--json-schema", &report_schema().to_string()])
             .arg("--plugin-dir")
             .arg(&request.plugin_dir);
@@ -224,21 +276,51 @@ impl CodingAgent for ClaudeCode {
             cmd = cmd.env_remove(key);
         }
 
-        let display = cmd.display();
-        let out = cmd.run().await?;
-        save_log(&request.log_path, &display, &out.stdout, &out.stderr);
-
-        if out.timed_out {
-            bail!(
-                "Claude Code did not finish within {} minutes",
-                self.cfg.timeout_minutes
-            );
+        if let Some(recorder) = &recorder {
+            cmd = cmd.on_stdout_line(recorder.sink());
         }
-        let message = result_message(&out.stdout).with_context(|| {
-            format!(
-                "Claude Code exited with {} and printed no result. stderr: {}",
-                out.code,
-                tail(out.stderr.trim(), 600)
+
+        let display = cmd.display();
+        let result = match cmd.run().await {
+            Ok(out) => {
+                save_log(&request.log_path, &display, &out.stdout, &out.stderr);
+                self.read_result(&out)
+            }
+            Err(err) => Err(err),
+        };
+        // A run that timed out or crashed never printed the result that
+        // prices its model calls. The recorder exports what it has anyway,
+        // and says why.
+        if let Some(recorder) = &recorder {
+            recorder.finish(result.as_ref().err().map(crate::telemetry::run_failure));
+        }
+        result
+    }
+}
+
+impl ClaudeCode {
+    /// Turn the finished process into a report, or into the reason there is
+    /// none.
+    fn read_result(&self, out: &crate::exec::Output) -> Result<AgentRun> {
+        if out.timed_out {
+            return Err(AgentFailure::error(
+                FailureKind::Timeout,
+                format!(
+                    "Claude Code did not finish within {} minutes",
+                    self.cfg.timeout_minutes
+                ),
+                out,
+            ));
+        }
+        let message = result_message(&out.stdout).ok_or_else(|| {
+            AgentFailure::error(
+                FailureKind::Crashed,
+                format!(
+                    "Claude Code exited with {} and printed no result. stderr: {}",
+                    out.code,
+                    tail(out.stderr.trim(), 600)
+                ),
+                out,
             )
         })?;
         let subtype = message
@@ -254,17 +336,26 @@ impl CodingAgent for ClaudeCode {
                 .get("result")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            bail!(
-                "Claude Code stopped early ({}): {}",
-                if subtype.is_empty() { "error" } else { subtype },
-                head(detail.trim(), 600)
-            );
+            return Err(AgentFailure::error(
+                if subtype.contains("budget") {
+                    FailureKind::BudgetExceeded
+                } else {
+                    FailureKind::StoppedEarly
+                },
+                format!(
+                    "Claude Code stopped early ({}): {}",
+                    if subtype.is_empty() { "error" } else { subtype },
+                    head(detail.trim(), 600)
+                ),
+                out,
+            ));
         }
 
         let report = match message.get("structured_output") {
             Some(value) if !value.is_null() => parse_report(value),
             _ => parse_report(message.get("result").unwrap_or(&Value::Null)),
-        }?;
+        }
+        .map_err(|err| AgentFailure::error(FailureKind::BadReport, format!("{err:#}"), out))?;
 
         Ok(AgentRun {
             report,

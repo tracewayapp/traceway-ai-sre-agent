@@ -189,7 +189,15 @@ pub async fn install(spec: &ServiceSpec, print_only: bool) -> Result<()> {
             .run_ok()
             .await?;
         Cmd::new("systemctl")
-            .args(["--user", "enable", "--now", UNIT])
+            .args(["--user", "enable", UNIT])
+            .run_ok()
+            .await
+            .context("systemctl could not enable the service")?;
+        // Not `enable --now`: starting a unit that is already running does
+        // nothing, so a second install would leave the old PATH and config
+        // in use. A restart also starts a unit that is not running yet.
+        Cmd::new("systemctl")
+            .args(["--user", "restart", UNIT])
             .run_ok()
             .await
             .context("systemctl could not start the service")?;
