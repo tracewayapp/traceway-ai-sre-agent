@@ -1,0 +1,11 @@
+--- a/quotes/pricing.py
++++ b/quotes/pricing.py
+@@ -13,7 +13,7 @@
+ def discount_percent(quantity: int) -> int:
+     """Return the discount of the highest tier that `quantity` reaches."""
+     tier = 0
+-    while quantity >= DISCOUNT_TIERS[tier + 1][0]:
++    while tier + 1 < len(DISCOUNT_TIERS) and quantity >= DISCOUNT_TIERS[tier + 1][0]:
+         tier += 1
+     return DISCOUNT_TIERS[tier][1]
+ 

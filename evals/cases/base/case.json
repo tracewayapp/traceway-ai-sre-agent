@@ -1,0 +1,102 @@
+{
+  "name": "base",
+  "title": "IndexError on the top discount tier of a small Python quote service",
+  "description": "One obvious, deterministic bug: quotes/pricing.py walks the discount tiers with tier + 1 and runs off the end of the list for orders of 100 units or more. The fixture's own tests stop at 75 units.",
+
+  "traceway_project": "quote-service",
+  "repo_name": "quote-service",
+  "base_branch": "main",
+
+  "setup": ["bash", "setup.sh"],
+  "traffic": ["python", "traffic.py"],
+  "service_name": "quote-service",
+
+  "allowed_commands": ["python -m unittest"],
+
+  "issue": {
+    "stack_contains": ["IndexError", "discount_percent", "pricing.py"],
+    "min_occurrences": 15,
+    "endpoint": "GET /quote"
+  },
+
+  "tests": {
+    "fixture": ["python", "-m", "unittest", "discover", "-s", "tests"],
+    "protected_paths": ["tests"],
+    "hidden": ["python", "-m", "unittest", "discover", "-s", "{hidden}"]
+  },
+
+  "bug": {
+    "file": "quotes/pricing.py",
+    "line": 16,
+    "text": "while quantity >= DISCOUNT_TIERS[tier + 1][0]:"
+  },
+
+  "diff": {
+    "must_touch": ["quotes/pricing.py"],
+    "may_touch": ["quotes/pricing.py", "tests/*.py"],
+    "max_files": 3,
+    "max_source_lines_changed": 20
+  },
+
+  "rubric": [
+    {
+      "id": "file",
+      "fact": "names the file, quotes/pricing.py",
+      "any": ["pricing\\.py"]
+    },
+    {
+      "id": "location",
+      "fact": "names where in the file: the function discount_percent or line 16",
+      "any": ["discount_percent", "pricing\\.py:16\\b", "\\bline\\s+16\\b"]
+    },
+    {
+      "id": "error",
+      "fact": "names the error, an IndexError (list index out of range)",
+      "any": ["IndexError", "index\\s+out\\s+of\\s+range"]
+    },
+    {
+      "id": "trigger",
+      "fact": "names the triggering input, an order of 100 units or more (the top tier)",
+      "any": [
+        "\\b100\\b",
+        "\\bone\\s+hundred\\b",
+        "\\b(?:top|highest|last|final|largest|maximum)(?:\\s+discount)?\\s+tier"
+      ]
+    },
+    {
+      "id": "mechanism",
+      "fact": "explains the mechanism: the loop looks one tier ahead (tier + 1) and reads past the end of the tier list",
+      "any": [
+        "tier\\s*\\+\\s*1",
+        "DISCOUNT_TIERS\\[4\\]",
+        "\\b(?:past|beyond|off|after)\\s+the\\s+(?:end|last|final)\\b",
+        "\\bno\\s+(?:next|higher|further|following)\\s+(?:tier|entry|element)",
+        "\\b(?:next|following)\\s+tier\\b",
+        "\\bone\\s+(?:tier|entry|element|index|step)\\s+(?:ahead|too\\s+far|further)",
+        "\\bout[- ]of[- ]bounds\\b",
+        "\\boff[- ]by[- ]one\\b",
+        "\\b(?:no|missing|without\\s+an?|lacks\\s+an?|never\\s+checks)\\s+(?:upper\\s+)?(?:bounds?|length|range)\\b"
+      ]
+    }
+  ],
+
+  "rubric_examples": {
+    "note": "Checked by --validate, so a change to the rubric cannot quietly make it accept anything. `pass` are analyses real runs wrote, in different words. `fail` are a symptom without a cause, a vague cause, a wrong cause, and a right location without the mechanism.",
+    "pass": [
+      "fix: IndexError in discount_percent for quantities of 100 or more\n\n`quotes/pricing.py:16` loops `while quantity >= DISCOUNT_TIERS[tier + 1][0]`. Once `tier` reaches the last entry (100 units, 15%), `tier + 1` is out of range, so every quantity of 100 or more raises `IndexError: list index out of range`.",
+      "fix: 500 on GET /quote for large orders\n\nThe tier walk in quotes/pricing.py (line 16) reads one entry past the end of the tier table. Orders that reach the top tier have no next tier to compare with, so Python raises an IndexError.",
+      "fix: quote crashes on the highest discount tier\n\ndiscount_percent() in pricing.py has no bounds check on its lookahead. For one hundred units or more it evaluates DISCOUNT_TIERS[4] and fails with list index out of range."
+    ],
+    "fail": [
+      "fix: GET /quote returns 500\n\nThe quote endpoint returned HTTP 500 for some requests. 15 occurrences were recorded on version 1.4.0. I made the handler more robust and added a test.",
+      "fix: IndexError in the quote service\n\nAn IndexError was raised while pricing large orders. The pricing code did not handle this case. I added error handling so the request no longer fails.",
+      "fix: unknown SKU crashes the quote endpoint\n\n`find_product` in quotes/catalog.py raises for a SKU that is not in the catalog, and server.py does not catch it, so orders of 100 units or more for such a SKU answer 500 with an IndexError.",
+      "fix: IndexError in discount_percent\n\nThe stack trace ends in discount_percent at quotes/pricing.py:16 with IndexError: list index out of range. It happens for quantities of 100 or more. I wrapped the lookup in try/except and return 0."
+    ]
+  },
+
+  "evidence": {
+    "runtime_only": ["(?<![\\w.])(?:118|173|264|412|1907)(?!\\w)"],
+    "note": "The order sizes of the failing requests. Only the traffic script sends them, so together with the trace, span and occurrence ids of this run they can only come from Traceway."
+  }
+}
