@@ -1,3 +1,15 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Traceway%20Logo%20White.png" />
+    <source media="(prefers-color-scheme: light)" srcset="Traceway%20Logo.png" />
+    <img src="Traceway Logo.png" alt="Traceway Logo" width="200" />
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://tracewayapp.com">Website</a> · <a href="https://docs.tracewayapp.com">Docs</a>
+</p>
+
 # Traceway AI SRE Agent
 
 A small Rust daemon that watches a [Traceway](https://tracewayapp.com) server for notifications and
@@ -25,6 +37,7 @@ It runs unattended, restarts itself when killed, and removes every worktree it c
 - [Skills](#skills)
 - [Security model](#security-model)
 - [Files and cleanup](#files-and-cleanup)
+- [Telemetry](#telemetry)
 - [Extending it](#extending-it)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
@@ -52,7 +65,9 @@ flowchart TD
 Step by step:
 
 1. **Poll.** Every 30 seconds the agent asks Traceway for open on-call pages, and optionally for
-   alert rule notifications. It uses the installed `traceway` CLI and never talks HTTP itself.
+   alert rule notifications. It reads and writes Traceway only through the installed `traceway`
+   CLIs. The one thing it sends over HTTP itself is its own [telemetry](#telemetry), when you
+   turn that on.
 2. **Decide.** Each notification gets a work key. For errors that is the issue hash, so ten pages
    about one issue produce one fix. A notification is skipped when the state file says it was
    handled, or when an open pull request or issue for the same key already exists.
@@ -74,7 +89,8 @@ Step by step:
 
 | Tool | Needed for | Notes |
 |---|---|---|
-| Rust 1.88 or newer | building | Uses the 2024 edition. |
+| Rust 1.88 or newer | building from source | Uses the 2024 edition. Not needed with a prebuilt binary. |
+| A C compiler (`cc`, `gcc` or `clang`) | building from source | For `ring`, the TLS crypto of the telemetry export. |
 | `git` | worktrees, commit, push | Push access to the repos, without a password prompt. |
 | `gh` | pull requests and issues | Run `gh auth login` once. |
 | `traceway` | reading from Traceway | `curl -fsSL https://cli.tracewayapp.com/install.sh \| sh` |
@@ -87,6 +103,41 @@ by email need commands that older releases do not have. `--check` tells you when
 macOS and Linux are supported.
 
 ## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tracewayapp/traceway-ai-sre-agent/main/scripts/install.sh | sh
+```
+
+The script downloads the binary of the latest
+[release](https://github.com/tracewayapp/traceway-ai-sre-agent/releases) for your machine, checks
+its sha256, and puts it in `~/.local/bin/traceway-sre-agent`. It needs no root, because the agent
+runs as you, with your own `git`, `gh` and coding tool logins. At the end it lists the
+[required tools](#requirements) that are still missing.
+
+Prebuilt binaries exist for Linux (x86_64 and arm64, static) and macOS (Intel and Apple Silicon).
+For any other machine, or a version with no release, the script builds from source with `cargo`
+instead, which needs Rust and a C compiler.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TRACEWAY_SRE_VERSION` | latest release | Release tag to install, like `v0.0.1`. |
+| `TRACEWAY_SRE_INSTALL_DIR` | `~/.local/bin` | Where the binary goes. |
+| `TRACEWAY_SRE_FROM_SOURCE` | unset | Set to `1` to build with `cargo` and skip the download. |
+| `TRACEWAY_SRE_RELEASES_URL` | GitHub Releases | Base URL that holds `<version>/<archive>`. Accepts `file://` for offline installs. |
+
+```sh
+# A fixed version, into another folder
+curl -fsSL https://raw.githubusercontent.com/tracewayapp/traceway-ai-sre-agent/main/scripts/install.sh | \
+  TRACEWAY_SRE_VERSION=v0.0.1 TRACEWAY_SRE_INSTALL_DIR=/usr/local/bin sh
+```
+
+**Update:** run the same command again, then `traceway-sre-agent service install` so the running
+service restarts on the new binary.
+
+**Uninstall:** `traceway-sre-agent service uninstall`, then delete the binary. State and logs are
+listed under [Files and cleanup](#files-and-cleanup).
+
+### From source
 
 ```sh
 git clone https://github.com/tracewayapp/traceway-ai-sre-agent
@@ -167,6 +218,8 @@ will most likely touch:
 | `projects[].repos[].allowed_commands` | Commands the tool may run, such as tests. | none |
 | `runtime.max_concurrent_jobs` | Jobs to run at the same time. | `1` |
 | `runtime.max_attempts_per_issue` | Tries before giving up. | `2` |
+| `telemetry.url`, `telemetry.token` | Traceway instance and project token for the agent's own [telemetry](#telemetry). | off |
+| `telemetry.capture_content` | Send prompts, answers, tool arguments and tool results. | `true` |
 
 Model and effort values go straight to the tool:
 
@@ -196,6 +249,7 @@ traceway-sre-agent --config config.yaml --check
 - every repo is a git repo, has the remote and base branch, has a git identity, and gives you
   write permission on the code host
 - the work folder is writable, and the Traceway skill is found
+- with a `telemetry` section: the instance accepts the token on its trace and log endpoints
 - the coding tool answers a one-word request with your model and effort
 
 The last step makes one small real request. Add `--offline` to skip it.
@@ -228,9 +282,65 @@ See [Putting the agent on an on-call schedule](#putting-the-agent-on-an-on-call-
 | `traceway-sre-agent service install` | Register the supervisor with launchd or systemd. |
 | `traceway-sre-agent service status` | Show whether the service is running. |
 | `traceway-sre-agent service uninstall` | Stop and remove the service. |
+| `traceway-sre-agent config` | Show where the config file is looked for, in order, and which one is used. |
+| `traceway-sre-agent help` | List every command and option. `help <command>` explains one command. |
 
-All of them take `--config <file>`. Without it the agent looks for `./config.yaml`, then
-`~/.config/traceway-sre-agent/config.yaml`. Add `-v` for debug logs.
+Add `-v` to any of them for debug logs.
+
+### Which config file is used
+
+The agent reads one config file. It looks in these places, in this order, and uses the first one
+that exists. Files are never merged.
+
+1. The file given with `--config <file>`.
+2. `./config.yaml` in the folder the agent is started from.
+3. `~/.config/traceway-sre-agent/config.yaml`.
+
+`traceway-sre-agent config` prints that list for your machine, says which file is used, and whether
+it loads:
+
+```
+$ traceway-sre-agent config
+Config files, in the order they are looked for.
+The first one found is used. Files are never merged.
+
+  1. --config FILE  (not given)
+  2. /home/me/code/config.yaml  (not found)
+  3. /home/me/.config/traceway-sre-agent/config.yaml  (found)
+
+Used: /home/me/.config/traceway-sre-agent/config.yaml
+It loads without errors.
+```
+
+It exits with 1 when no file is found or the file does not load. The background service does not
+search: `service install` writes the absolute path of the file in use into the service definition,
+so run `service install` again after moving the config.
+
+### Commands at a glance
+
+```
+$ traceway-sre-agent help
+Usage: traceway-sre-agent [OPTIONS] [COMMAND]
+
+Commands:
+  run        Run the worker loop in the foreground (the default)
+  check      Test this machine's setup and exit (same as --check)
+  config     Show where the config file is looked for, in order, and which one is used
+  trigger    Run one job now for a known issue, without waiting for an alert
+  supervise  Run the worker under a supervisor that restarts it when it dies
+  service    Install, remove or inspect the background service (launchd or systemd)
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <FILE>  Path to the YAML config
+      --check          Test this machine's setup and exit
+      --offline        With --check: skip the live request to the coding tool
+      --once           Handle what is pending right now, then exit
+      --dry-run        Show what would be done. No coding tool, no push, no PR, no acknowledgement
+  -v, --verbose        Log more detail
+  -h, --help           Print help
+  -V, --version        Print version
+```
 
 ### Staying alive
 
@@ -471,6 +581,68 @@ inspection.
 
 To make the agent forget everything it handled, stop it and delete `state.json`.
 
+## Telemetry
+
+The agent can report on itself to Traceway over OpenTelemetry, so that after a run in production
+you can see exactly what it did and how. It is off until the config has a `telemetry` section:
+
+```yaml
+telemetry:
+  url: https://cloud.tracewayapp.com
+  token: <token of an OpenTelemetry project>
+```
+
+**The token must belong to a project created with the framework "OpenTelemetry".** Give the agent
+a project of its own. With the token of a browser or mobile project Traceway stores the data but
+shows no task, no AI trace and no conversation. `--check` proves that the instance accepts the
+token. It cannot see the project's framework, so check that one in the dashboard.
+
+What is sent, and where it shows up:
+
+| In Traceway | What it is |
+|---|---|
+| **Tasks**, `sre-job` | One trace per job. The waterfall has a span per phase (`sre.collect_facts`, `sre.worktree`, `sre.agent_run`, `sre.validate`, `sre.publish`, `sre.acknowledge`, `sre.cleanup`), a span per subprocess (`exec git push`, `exec gh pr create`, `exec claude`), every model call and every tool call. The task's attributes say how it ended: `sre.job.outcome` (`pr`, `issue`, `failed`, `aborted`, `crashed`), the pull request URL, the tool, model, cost and turns. |
+| **Tasks**, `sre-poll` | A poll cycle. Only cycles that started a job, skipped a covered notification or failed are sent, plus one every 10 minutes as a sign of life. A job links back to the cycle that started it. |
+| **AI Traces** | One row per model call of the coding tool, named `SRE Agent`. Calls of a sub-agent are named apart, for example `SRE Agent / Explore sub-agent`. Each has the model, token counts, cached and reasoning tokens, cost and finish reason. |
+| **AI Traces, Conversations** | One conversation per job attempt. Its id is the job id (`<key>-<timestamp>`, also in the log lines and the saved log name), and it holds the calls of the main agent and of its sub-agents. Open it to read the job as a chat, with every tool call and its result. |
+| **AI Traces, Users** | The Traceway project a job worked for (`user.id` is its project id), so cost can be read per watched project. |
+| **Issues** | Every failure, linked to the job it happened in: a coding tool that timed out, crashed, stopped early, ran over budget or returned a bad report (`CodingToolTimeout`, `CodingToolCrashed`, ...), a failed phase (`PublishFailed`, `WorktreeFailed`, ...), a source that cannot be polled, a panic, a worker that the supervisor saw die (`WorkerKilled`, `WorkerExited`), and a job that a dead worker left behind (`JobInterrupted`). |
+| **Logs** | Every log line of the daemon. Lines written by a job carry its trace id, so they open from the task. |
+
+Tool calls are spans named `execute_tool <name>` next to the model calls. A sub-agent's calls and
+tools hang under the `execute_tool Agent` span that started it.
+
+Cost comes from the coding tool. Claude Code bills per model at the end of a turn, and the agent
+shares that amount out over the turn's calls by token weight, so a conversation adds up to what
+Claude Code reported. A run that ends without a bill (a timeout, a crash, a kill) is still exported
+in full. Its calls carry `sre.agent.run_failure`, and either no cost or a cost estimated from an
+earlier run, marked `sre.cost.estimated`. Codex reports far less: no cost, no model name, and
+tokens only per turn. The agent infers where one model call ends and the next begins, puts the
+turn's tokens on the last call of the turn, and sends no cost.
+
+**Content and privacy.** With `capture_content: true` (the default) prompts, model answers, tool
+arguments and tool results are sent, cut to a bounded size. That is what makes the chat view work,
+and it means source code and whatever production data the tool looked at is stored in that
+Traceway project. With `capture_content: false` only names, timings, token counts, costs and error
+messages are sent. The end of a failed command's stderr counts as an error message.
+
+The token is a secret. It is read from the config file only (`chmod 600` it, `--check` warns
+otherwise) and `OTEL_EXPORTER_OTLP_*` variables are ignored. It never reaches the coding tool's
+environment. Because the tool can read files, the token is also blanked out of everything the tool
+produces before that is exported, saved to the job log or put in a pull request, and a change that
+contains it is discarded instead of pushed.
+
+Telemetry never gets in the way of the work. Export runs on its own thread with bounded queues and
+timeouts, a failed export is logged and dropped, and a job behaves the same with Traceway down.
+Everything is flushed when the process exits, also on SIGTERM. One thing cannot be saved: when the
+worker is killed hard (SIGKILL, out of memory) in the middle of a job, the model calls of the turn
+in progress and the job's own task row are lost. The phases, tool calls and log lines up to that
+point are there, and the supervisor and the next start report the crash.
+
+With telemetry on, the coding tool is asked for its event stream (Claude Code:
+`--output-format stream-json --verbose`, Codex: `--json`), so the saved job log holds the whole
+transcript instead of only the final result.
+
 ## Extending it
 
 Three traits keep the parts separate.
@@ -510,6 +682,7 @@ src/check.rs        --check
 src/supervisor.rs   supervise
 src/service.rs      launchd and systemd
 src/exec.rs         child processes with timeouts
+src/telemetry/      OpenTelemetry export: job traces, logs, issues, AI traces
 plugin/             the fix skill, compiled into the binary
 ```
 
@@ -559,6 +732,38 @@ end-to-end tests run the real binary against a real git repo with a local bare r
 `traceway-write`, `gh` and `claude` are replaced by small shell scripts, so no network and no
 credentials are needed. They cover the pull request path, the issue path, retries, duplicate
 detection, dry run, crash recovery and `--check`.
+[`tests/telemetry_e2e.rs`](tests/telemetry_e2e.rs) does the same with telemetry on, against a local
+OTLP receiver, with a `claude` that replays a recorded stream.
+
+[`evals/`](evals/README.md) holds the end-to-end eval with a real model. It starts a Traceway
+instance, runs a small service with a known bug against it, lets the agent and a real coding tool
+fix the recorded issue, and grades the pull request with a held-out test and a rubric.
+
+```sh
+python3 evals/run.py --validate      # check the cases, free
+python3 evals/run.py --dry-run       # everything except the coding tool, free
+python3 evals/run.py                 # the real run, costs model usage
+python3 evals/run.py --regrade DIR   # grade saved results again, free
+```
+
+The run also points the agent's own telemetry at that Traceway instance and checks that the job,
+its model calls and its conversation arrive.
+
+The eval runs on your own machine only. It is not wired into any CI workflow.
+
+### Releasing
+
+Set the new version in `Cargo.toml`, commit, then push a matching tag:
+
+```sh
+git tag v0.0.1
+git push origin v0.0.1
+```
+
+The [`Release`](.github/workflows/release.yml) workflow builds the four binaries, writes
+`checksums.txt` and publishes a GitHub release. [`scripts/install.sh`](scripts/install.sh) picks up
+the newest release from then on. The workflow refuses a tag that does not match the version in
+`Cargo.toml`.
 
 ## Limitations
 

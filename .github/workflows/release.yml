@@ -1,0 +1,108 @@
+name: Release
+
+# Pushing a tag like v0.0.1 builds the binaries scripts/install.sh downloads
+# and publishes them as a GitHub release.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl builds, so one Linux binary runs on every distribution.
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04}
+          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
+          - {target: aarch64-apple-darwin, runner: macos-14}
+          - {target: x86_64-apple-darwin, runner: macos-14}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The tag matches the version in Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: musl C compiler
+        if: contains(matrix.target, 'linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          name="traceway-sre-agent-${TARGET}"
+          mkdir -p "pkg/${name}"
+          cp "target/${TARGET}/release/traceway-sre-agent" "pkg/${name}/"
+          cp README.md LICENSE config.example.yaml "pkg/${name}/"
+          tar -czf "${name}.tar.gz" -C pkg "${name}"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-${{ matrix.target }}
+          path: traceway-sre-agent-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: pkg-*
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum traceway-sre-agent-*.tar.gz > checksums.txt
+          cat checksums.txt
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag \
+            artifacts/traceway-sre-agent-*.tar.gz artifacts/checksums.txt
