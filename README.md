@@ -154,12 +154,25 @@ traceway:
   sources: [pages, alert_history]              # the default
   rule_types: []                               # the default: every rule type
 
+forge:
+  draft_prs: false             # open PRs ready for review (default: true)
+
 projects:
   - traceway_project: My Backend          # project name or id in Traceway
     repos:
       - path: ~/code/my-backend           # local checkout of its code
         allowed_commands: ["go test ./..."]   # what the agent may run to prove a fix
+      - path: ~/code/my-frontend
+        allowed_commands: ["npm test"]
 ```
+
+The first entry in each project's `repos` list determines where the agent opens GitHub issues.
+The coding tool also starts in that repository's worktree. In this example, issues go to
+`my-backend`. A fix that changes only `my-frontend` opens a PR there. A fix that changes both
+repositories opens one PR in each.
+
+Pull requests are drafts by default. Set `forge.draft_prs` to `false`, as above, to open every
+new PR ready for review across all configured projects.
 
 Run `traceway-sre-agent config` again whenever you are not sure which file is in use, or whether it
 is valid. It ends with `It loads without errors.` when all is well.
@@ -214,8 +227,9 @@ traceway-sre-agent service uninstall   # stop and remove it
 
 Its log is at `~/.local/state/traceway-sre-agent/logs/service.log`.
 
-Run `service install` again after you update the agent or move the config file. To update, run the
-[install](#install) command again.
+After you edit or move the config file, let active jobs finish, then run
+`traceway-sre-agent service install` again to load it. To update the agent itself, rerun the
+[install command](#install), then rerun `traceway-sre-agent service install`.
 
 `traceway-sre-agent help` lists every command.
 
