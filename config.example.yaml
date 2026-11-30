@@ -65,12 +65,12 @@ traceway:
   # How often to ask Traceway for new notifications.
   poll_interval_seconds: 30
 
-  # Only react to these rule types, from either source. The default is the
-  # two rule types that point at one issue, which the agent can fix in code.
-  # Add more (endpoint_p95_threshold, apdex_drop, metric_threshold, ...) to
-  # investigate those too, or set [] to react to every rule type. Without a
-  # filter, every metric and latency notification starts a job.
-  rule_types: [new_error, error_regression]
+  # Only react to these rule types, from either source. Left out or [], the
+  # agent reacts to every rule type: errors, regressions, latency, Apdex,
+  # metric thresholds and the rest. List rule types to narrow it, for example
+  # [new_error, error_regression] for only the alerts that point at one issue.
+  # A rule that keeps firing starts at most one job per day.
+  rule_types: []
 
   # Only handle pages that were delivered to this organization member.
   # Set it to the account you put on the on-call schedule for the agent.

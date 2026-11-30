@@ -130,9 +130,9 @@ pub struct TracewayConfig {
     pub sources: Vec<SourceKind>,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_seconds: u64,
-    /// Only handle these rule types, from either source. Left out, it is
-    /// `new_error` and `error_regression`. An explicit empty list means all.
-    #[serde(default = "default_rule_types")]
+    /// Only handle these rule types, from either source. Left out or empty,
+    /// every rule type is handled.
+    #[serde(default)]
     pub rule_types: Vec<String>,
     /// Only handle pages delivered to this organization member. Accepts an
     /// email, a display name, or a numeric user id.
@@ -289,11 +289,6 @@ fn default_timeout_minutes() -> u64 {
 /// an ordinary channel (email, Slack) and never open an on-call page.
 fn default_sources() -> Vec<SourceKind> {
     vec![SourceKind::Pages, SourceKind::AlertHistory]
-}
-/// The rule types that point at one issue, which the agent can fix in code.
-/// Without a filter, every metric or latency notification would start a job.
-fn default_rule_types() -> Vec<String> {
-    vec!["new_error".into(), "error_regression".into()]
 }
 fn default_poll_interval() -> u64 {
     30
@@ -516,9 +511,9 @@ projects:
             cfg.traceway.sources,
             vec![SourceKind::Pages, SourceKind::AlertHistory]
         );
-        assert_eq!(
-            cfg.traceway.rule_types,
-            vec!["new_error", "error_regression"]
+        assert!(
+            cfg.traceway.rule_types.is_empty(),
+            "left out, every rule type is handled"
         );
         assert_eq!(cfg.traceway.acknowledge, AckMode::OnPr);
         assert_eq!(cfg.traceway.server_url(), "https://cloud.tracewayapp.com");
@@ -532,16 +527,16 @@ projects:
     }
 
     #[test]
-    fn explicit_sources_and_empty_rule_types_override_defaults() {
+    fn explicit_sources_and_rule_types_override_defaults() {
         let text = MINIMAL.replace(
             "  profile: default\n",
-            "  profile: default\n  sources: [pages]\n  rule_types: []\n",
+            "  profile: default\n  sources: [pages]\n  rule_types: [new_error, error_regression]\n",
         );
         let cfg = Config::parse(&text, Path::new("/tmp")).unwrap();
         assert_eq!(cfg.traceway.sources, vec![SourceKind::Pages]);
-        assert!(
-            cfg.traceway.rule_types.is_empty(),
-            "an explicit [] means every rule type"
+        assert_eq!(
+            cfg.traceway.rule_types,
+            vec!["new_error", "error_regression"]
         );
     }
 

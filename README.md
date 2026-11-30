@@ -76,12 +76,11 @@ Most teams start with alert rules that send email or Slack, and no on-call sched
 `alert_history` is the source that matters: with only `pages`, the agent would poll forever and
 never get any work.
 
-By default it only reacts to two rule types, `new_error` and `error_regression`. Both point at one
-issue, with a stack trace the agent can fix in code. Latency, Apdex and metric alerts are ignored,
-because otherwise every one of those notifications would start a job. Add their rule types
-(`endpoint_p95_threshold`, `apdex_drop`, `metric_threshold` and so on) to `rule_types` to have the
-agent investigate them too, or set `rule_types: []` to react to every rule type. The filter
-applies to both sources.
+By default it reacts to every rule type: new errors and regressions, which point at one issue with
+a stack trace, and latency, Apdex, metric and every other alert, which it investigates from the
+rule and its telemetry. A rule that keeps firing starts at most one job per day. To narrow it, list
+the rule types in `rule_types`, for example `[new_error, error_regression]` for only the alerts
+that point at one issue. The filter applies to both sources.
 
 `alert_history` looks back 60 minutes on every poll (`alert_history_lookback_minutes`). An alert
 sent while the agent was stopped for longer than that is not picked up. Run it by hand with
@@ -153,7 +152,7 @@ traceway:
   profile: sre               # the profile you logged `traceway` in with
   write_profile: sre         # the profile you logged `traceway-write` in with
   sources: [pages, alert_history]              # the default
-  rule_types: [new_error, error_regression]    # the default
+  rule_types: []                               # the default: every rule type
 
 projects:
   - traceway_project: My Backend          # project name or id in Traceway
