@@ -14,10 +14,11 @@
 
 The Traceway AI SRE Agent answers production alerts with pull requests.
 
-It watches your [Traceway](https://tracewayapp.com) server. When an on-call page or an alert comes
-in, it starts Claude Code or Codex on your machine, finds the root cause, fixes the code, proves the
-fix with your tests, and opens a pull request that explains what happened. Then it acknowledges the
-page, so nobody is woken up for a problem that already has a fix waiting.
+It watches your [Traceway](https://tracewayapp.com) server. When a new error or an error regression
+is reported, whether as an on-call page or as an alert sent to email, Slack or any other channel, it
+starts Claude Code or Codex on your machine, finds the root cause, fixes the code, proves the fix
+with your tests, and opens a pull request that explains what happened. If the alert paged someone,
+it then acknowledges the page, so nobody is woken up for a problem that already has a fix waiting.
 
 It runs in the background, with nobody watching it.
 
@@ -47,18 +48,44 @@ in production" closes without anyone in it.
 
 The agent repeats one loop:
 
-1. **Poll.** Every 30 seconds it asks Traceway for new on-call pages and alerts.
+1. **Poll.** Every 30 seconds it asks Traceway for new on-call pages and for alert notifications
+   sent to a channel. See [What the agent reacts to](#what-the-agent-reacts-to).
 2. **Investigate.** Claude Code or Codex reads the stack traces, logs and traces in Traceway until
    it knows the root cause.
 3. **Fix.** It changes the code in a fresh git worktree, so your own checkout is never touched, and
    runs your tests to prove the fix.
 4. **Commit.** The agent commits, pushes a branch and opens a pull request with the root cause
    analysis, the evidence and the fix.
-5. **Acknowledge.** It acknowledges the page, removes the worktree, and goes back to polling.
+5. **Acknowledge.** If the alert opened an on-call page, it acknowledges the page. Then it removes
+   the worktree and goes back to polling.
 
 Not every problem can be fixed in code. When the cause is somewhere else, such as infrastructure or
-a dependency, the agent opens an issue that explains why, and leaves the page open so it reaches a
+a dependency, the agent opens an issue that explains why, and leaves any page open so it reaches a
 person.
+
+## What the agent reacts to
+
+The agent reads two sources, both on by default:
+
+| Source | What it reads | What Traceway needs |
+|---|---|---|
+| `pages` | Open on-call pages. The only kind the agent can acknowledge. | An alert rule that sends to an **escalation** channel, with an escalation policy and an on-call schedule behind it. Without that, Traceway never opens a page. |
+| `alert_history` | Notifications that alert rules already sent to an ordinary channel: email, Slack, Telegram, a webhook and so on. | Nothing beyond the alert rules you already have. Needs `traceway` CLI 2.0.11 or newer. |
+
+Most teams start with alert rules that send email or Slack, and no on-call schedule. For them
+`alert_history` is the source that matters: with only `pages`, the agent would poll forever and
+never get any work.
+
+By default it only reacts to two rule types, `new_error` and `error_regression`. Both point at one
+issue, with a stack trace the agent can fix in code. Latency, Apdex and metric alerts are ignored,
+because otherwise every one of those notifications would start a job. Add their rule types
+(`endpoint_p95_threshold`, `apdex_drop`, `metric_threshold` and so on) to `rule_types` to have the
+agent investigate them too, or set `rule_types: []` to react to every rule type. The filter
+applies to both sources.
+
+`alert_history` looks back 60 minutes on every poll (`alert_history_lookback_minutes`). An alert
+sent while the agent was stopped for longer than that is not picked up. Run it by hand with
+`traceway-sre-agent trigger --project <project> --issue <hash>`.
 
 ## Install
 
@@ -78,7 +105,7 @@ in on the same machine:
 |---|---|---|
 | `git` | Committing and pushing the fix | Push access to your repos, without a password prompt. |
 | `gh` | Opening pull requests and issues | `gh auth login` |
-| `traceway` | Reading from Traceway | `curl -fsSL https://cli.tracewayapp.com/install.sh \| sh`<br>`traceway login --url https://cloud.tracewayapp.com --profile sre` |
+| `traceway` | Reading from Traceway. 2.0.11 or newer for the `alert_history` source. | `curl -fsSL https://cli.tracewayapp.com/install.sh \| sh`<br>`traceway login --url https://cloud.tracewayapp.com --profile sre` |
 | `traceway-write` | Acknowledging pages | `curl -fsSL https://cli.tracewayapp.com/install.sh \| sh -s -- --write`<br>`traceway-write login --url https://cloud.tracewayapp.com --profile sre` |
 | `claude` or `codex` | Finding and fixing the problem | Whichever you prefer, already logged in. |
 
@@ -125,6 +152,8 @@ traceway:
   server_url: https://cloud.tracewayapp.com
   profile: sre               # the profile you logged `traceway` in with
   write_profile: sre         # the profile you logged `traceway-write` in with
+  sources: [pages, alert_history]              # the default
+  rule_types: [new_error, error_regression]    # the default
 
 projects:
   - traceway_project: My Backend          # project name or id in Traceway

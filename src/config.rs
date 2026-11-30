@@ -130,8 +130,9 @@ pub struct TracewayConfig {
     pub sources: Vec<SourceKind>,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_seconds: u64,
-    /// Only handle these rule types. Empty means all.
-    #[serde(default)]
+    /// Only handle these rule types, from either source. Left out, it is
+    /// `new_error` and `error_regression`. An explicit empty list means all.
+    #[serde(default = "default_rule_types")]
     pub rule_types: Vec<String>,
     /// Only handle pages delivered to this organization member. Accepts an
     /// email, a display name, or a numeric user id.
@@ -284,8 +285,15 @@ impl Default for RuntimeConfig {
 fn default_timeout_minutes() -> u64 {
     45
 }
+/// Both sources, so an agent also works for teams whose alert rules send to
+/// an ordinary channel (email, Slack) and never open an on-call page.
 fn default_sources() -> Vec<SourceKind> {
-    vec![SourceKind::Pages]
+    vec![SourceKind::Pages, SourceKind::AlertHistory]
+}
+/// The rule types that point at one issue, which the agent can fix in code.
+/// Without a filter, every metric or latency notification would start a job.
+fn default_rule_types() -> Vec<String> {
+    vec!["new_error".into(), "error_regression".into()]
 }
 fn default_poll_interval() -> u64 {
     30
@@ -504,7 +512,14 @@ projects:
         assert_eq!(cfg.agent.tool, ToolKind::ClaudeCode);
         assert_eq!(cfg.agent.timeout_minutes, 45);
         assert_eq!(cfg.agent.permission_mode, PermissionMode::Restricted);
-        assert_eq!(cfg.traceway.sources, vec![SourceKind::Pages]);
+        assert_eq!(
+            cfg.traceway.sources,
+            vec![SourceKind::Pages, SourceKind::AlertHistory]
+        );
+        assert_eq!(
+            cfg.traceway.rule_types,
+            vec!["new_error", "error_regression"]
+        );
         assert_eq!(cfg.traceway.acknowledge, AckMode::OnPr);
         assert_eq!(cfg.traceway.server_url(), "https://cloud.tracewayapp.com");
         assert!(cfg.forge.draft_prs);
@@ -514,6 +529,20 @@ projects:
         assert_eq!(repo.name(), "backend");
         assert!(repo.path.is_absolute());
         assert!(!repo.path.to_string_lossy().contains('~'));
+    }
+
+    #[test]
+    fn explicit_sources_and_empty_rule_types_override_defaults() {
+        let text = MINIMAL.replace(
+            "  profile: default\n",
+            "  profile: default\n  sources: [pages]\n  rule_types: []\n",
+        );
+        let cfg = Config::parse(&text, Path::new("/tmp")).unwrap();
+        assert_eq!(cfg.traceway.sources, vec![SourceKind::Pages]);
+        assert!(
+            cfg.traceway.rule_types.is_empty(),
+            "an explicit [] means every rule type"
+        );
     }
 
     #[test]

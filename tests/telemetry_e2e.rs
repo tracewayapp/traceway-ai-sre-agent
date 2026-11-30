@@ -46,6 +46,7 @@ case "$1 $2" in
   "pages show") cat "$STUB_DIR/page.json" ;;
   "exceptions show") cat "$STUB_DIR/exception.json" ;;
   "exceptions list") echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}' ;;
+  "notification-history list") echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}' ;;
   *) echo '{"error":"usage_error","message":"unknown command","exit_code":2}' >&2; exit 2 ;;
 esac
 "#;

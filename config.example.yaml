@@ -51,18 +51,26 @@ traceway:
   # Create it with: traceway-write login --url <server_url> --profile <name>
   # write_profile: default
 
-  # Where notifications come from.
-  #   pages          open on-call pages. These can be acknowledged.
-  #   alert_history  alert rule notifications sent to a channel. Covers rules
-  #                  with no escalation policy. Needs traceway CLI 2.0.11+.
-  sources: [pages]
+  # Where notifications come from. Both are on by default.
+  #   pages          open on-call pages. Traceway opens one only when an alert
+  #                  rule sends to an escalation channel, which needs an
+  #                  escalation policy and an on-call schedule. These can be
+  #                  acknowledged.
+  #   alert_history  alert rule notifications already sent to an ordinary
+  #                  channel (email, Slack, a webhook and so on). Covers teams
+  #                  without on-call. Needs traceway CLI 2.0.11+.
+  # With only [pages] and no escalation channel, the agent never gets work.
+  sources: [pages, alert_history]
 
   # How often to ask Traceway for new notifications.
   poll_interval_seconds: 30
 
-  # Only react to these rule types. Empty means all of them.
-  # Rule types that carry an issue: new_error, error_regression.
-  rule_types: []
+  # Only react to these rule types, from either source. The default is the
+  # two rule types that point at one issue, which the agent can fix in code.
+  # Add more (endpoint_p95_threshold, apdex_drop, metric_threshold, ...) to
+  # investigate those too, or set [] to react to every rule type. Without a
+  # filter, every metric and latency notification starts a job.
+  rule_types: [new_error, error_regression]
 
   # Only handle pages that were delivered to this organization member.
   # Set it to the account you put on the on-call schedule for the agent.
@@ -83,7 +91,9 @@ traceway:
   # ~/.claude/skills/traceway and ~/.codex/skills/traceway when left out.
   # skills_dir: ~/.agents/skills/traceway
 
-  # How far back the alert_history source looks on every poll.
+  # How far back the alert_history source looks on every poll. A notification
+  # sent while the agent was stopped for longer than this is not picked up;
+  # run `traceway-sre-agent trigger` for it instead.
   alert_history_lookback_minutes: 60
 
   # Binary names or absolute paths.
