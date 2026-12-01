@@ -6,7 +6,14 @@ rust-version = "1.88"
 license = "MIT"
 description = "Watches a Traceway server for notifications and opens fix PRs with Claude Code or Codex"
 
+[features]
+assignment-runner = ["dep:flate2", "dep:sha1", "dep:tar", "dep:tempfile"]
+
 [dependencies]
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
+sha1 = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -17,7 +24,7 @@ opentelemetry = { version = "0.33", default-features = false, features = ["trace
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "internal-logs"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "logs", "http-proto", "reqwest-blocking-client", "gzip-http", "internal-logs"] }
 opentelemetry-appender-tracing = "0.33"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -29,11 +36,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 which = "7"
 
 [dev-dependencies]
-flate2 = "1"
+tempfile = "3"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "testing"] }
 prost = "0.14"
-tempfile = "3"
 
 [profile.release]
 lto = "thin"

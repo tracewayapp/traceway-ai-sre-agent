@@ -236,3 +236,7 @@ After you edit or move the config file, let active jobs finish, then run
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Extending the agent
+
+The `traceway_sre_agent` library exposes the coding-agent and forge interfaces used by the local daemon. For a Unix one-assignment runner, enable the `assignment-runner` Cargo feature and implement `assignment::JobBroker` to supply a versioned assignment, an immutable repository archive, model responses, and a result sink. Invoke `assignment::run` once for investigation and again in a fresh task for verification. The hosting application controls credentials, admission, and publication.
