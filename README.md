@@ -54,14 +54,15 @@ The agent repeats one loop:
    it knows the root cause.
 3. **Fix.** It changes the code in a fresh git worktree, so your own checkout is never touched, and
    runs your tests to prove the fix.
-4. **Commit.** The agent commits, pushes a branch and opens a pull request with the root cause
-   analysis, the evidence and the fix.
+4. **Commit.** The agent commits, pushes a branch and opens a pull request. It reads top down:
+   the impact (what broke, who it hit and how), a quick rundown of the cause, then the fix. The
+   reasoning, what Traceway recorded and the evidence are folded below.
 5. **Acknowledge.** If the alert opened an on-call page, it acknowledges the page. Then it removes
    the worktree and goes back to polling.
 
 Not every problem can be fixed in code. When the cause is somewhere else, such as infrastructure or
-a dependency, the agent opens an issue that explains why, and leaves any page open so it reaches a
-person.
+a dependency, the agent opens an issue in the same order, with the fix it proposes in place of a
+change, and leaves any page open so it reaches a person.
 
 ## What the agent reacts to
 

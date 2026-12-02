@@ -472,6 +472,14 @@ pub async fn run(config_path: &Path, offline: bool) -> bool {
             skills::FIX_SKILL.len()
         ),
     );
+    r.add(
+        Status::Pass,
+        "report skill",
+        format!(
+            "built in ({} bytes), loaded as traceway-sre:report",
+            skills::REPORT_SKILL.len()
+        ),
+    );
 
     r.section("Telemetry");
     match &cfg.telemetry {

@@ -1,6 +1,9 @@
-//! Markdown for pull requests and issues. Detection facts come straight
-//! from Traceway, the analysis comes from the coding tool, and anything
-//! untrusted is kept inside code fences or code spans.
+//! Markdown for pull requests and issues. Both read top down in the same
+//! order: the impact, a quick rundown of the cause, then the fix. Whatever
+//! backs that up (the reasoning, what Traceway recorded, the evidence, the
+//! run) follows in collapsed blocks. Detection facts come straight from
+//! Traceway, the analysis comes from the coding tool, and anything untrusted
+//! is kept inside code fences or code spans.
 
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 
@@ -17,6 +20,8 @@ const EVIDENCE_FILE_LIMIT: usize = 8_000;
 /// Room kept free for the line that names the evidence files left out. A
 /// job hands over at most 20 files, each named with up to 80 characters.
 const LEFT_OUT_NOTE_ROOM: usize = 2_000;
+/// Room for the block that folds all the evidence away.
+const EVIDENCE_WRAP_ROOM: usize = 200;
 
 /// What the daemon read from Traceway about a notification before the
 /// coding tool ran.
@@ -148,10 +153,36 @@ fn fence(text: &str, lang: &str) -> String {
 }
 
 fn details(summary: &str, body: &str) -> String {
+    details_block(summary, body, false)
+}
+
+/// A block the reader can fold. It starts folded unless `open` is set.
+fn details_block(summary: &str, body: &str, open: bool) -> String {
     format!(
-        "<details>\n<summary>{}</summary>\n\n{body}\n\n</details>",
+        "<details{}>\n<summary>{}</summary>\n\n{body}\n\n</details>",
+        if open { " open" } else { "" },
         html_escape(&one_line(summary, 160))
     )
+}
+
+/// The first paragraph of a Markdown field.
+fn first_paragraph(text: &str) -> &str {
+    text.trim().split("\n\n").next().unwrap_or_default()
+}
+
+/// Close what a cut through the middle of `text` left open, so the footer
+/// that follows is neither a code block nor folded away.
+fn close_open_blocks(text: &str) -> String {
+    let mut out = text.trim_end().to_string();
+    if let Some(fence) = open_fence(&out) {
+        out.push_str(&format!("\n{fence}"));
+    }
+    let open = out.matches("<details").count();
+    let closed = out.matches("</details>").count();
+    for _ in closed..open {
+        out.push_str("\n\n</details>");
+    }
+    out
 }
 
 /// Strip leading whitespace from every line, as in `git show --stat` output.
@@ -515,6 +546,31 @@ fn timeline(input: &ReportInput) -> String {
     out
 }
 
+/// What the daemon read from Traceway itself: the alert, the timeline, the
+/// trend and the stack trace. None of it was written by the coding tool.
+fn detection(input: &ReportInput) -> String {
+    let mut out = detection_table(input);
+    out.push_str("\n**Timeline**\n\n");
+    out.push_str(&timeline(input));
+    if let Some(chart) = trend_chart(&input.facts.trend, input.facts.trend_is_sample) {
+        out.push_str("\n**Occurrence trend**\n\n");
+        out.push_str(&chart);
+        out.push('\n');
+    }
+    if let Some(trace) = stack_trace(input) {
+        out.push('\n');
+        out.push_str(&trace);
+        out.push('\n');
+    }
+    if !input.facts.notes.is_empty() {
+        out.push_str("\nSome Traceway lookups failed while collecting these details:\n");
+        for note in &input.facts.notes {
+            out.push_str(&format!("- {}\n", one_line(note, 300)));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn stack_trace(input: &ReportInput) -> Option<String> {
     let trace = input
         .facts
@@ -677,10 +733,13 @@ pub fn commit_message(report: &AgentReport, n: &Notification) -> String {
     }
     let subject = subject.trim_end_matches('.');
     let mut message = format!("fix: {subject}\n\n");
-    let summary = one_line(&report.summary, 600);
-    if !summary.is_empty() {
-        message.push_str(&summary);
-        message.push_str("\n\n");
+    // What broke and for whom, then what the change does.
+    for paragraph in [report.impact.as_str(), first_paragraph(&report.fix_summary)] {
+        let paragraph = one_line(paragraph, 400);
+        if !paragraph.is_empty() {
+            message.push_str(&paragraph);
+            message.push_str("\n\n");
+        }
     }
     message.push_str(&format!(
         "Traceway-Issue: {}\nPrepared by the Traceway SRE agent.\n",
@@ -692,59 +751,43 @@ pub fn commit_message(report: &AgentReport, n: &Notification) -> String {
 pub fn render(input: &ReportInput) -> String {
     let n = input.notification;
     let report = input.report;
+    let run = input.run;
     let mut head_part = String::new();
 
     match input.kind {
         Kind::PullRequest => head_part.push_str(&format!(
             "> Opened by the Traceway SRE agent in response to {}. The analysis and the change \
              were produced by {} with nobody watching. Review it like any other pull request \
-             before merging.\n\n",
+             before merging.",
             trigger_phrase(n),
-            input.run.tool_label
+            run.tool_label
         )),
         Kind::Issue => head_part.push_str(&format!(
             "> Opened by the Traceway SRE agent in response to {}. {} investigated and did not \
-             produce a fix. The reason is below, so a person can take it from here.\n\n",
+             produce a fix, so a person has to take it from here.",
             trigger_phrase(n),
-            input.run.tool_label
+            run.tool_label
         )),
     }
+    // Whether the page still escalates is the first thing a person on call
+    // needs to know, so it is not left to the folded run details.
+    if !run.ack_note.is_empty() {
+        head_part.push_str(&format!(" On-call page: {}.", run.ack_note));
+    }
+    head_part.push_str("\n\n");
 
-    head_part.push_str(&format!("## Summary\n\n{}\n\n", field(&report.summary)));
-
-    if input.kind == Kind::Issue {
+    // The three sections every reader gets, in the order they ask: how bad
+    // is it, what happened, and what is done about it.
+    head_part.push_str(&format!("## Impact\n\n{}\n\n", field(&report.impact)));
+    let has_cause = !report.root_cause.trim().is_empty();
+    // A run that failed has no cause to show. An empty heading would only
+    // push the reason further down.
+    if has_cause || input.kind == Kind::PullRequest {
         head_part.push_str(&format!(
-            "## Why it was not fixed\n\n{}\n\n",
-            field(&report.why_not_fixed)
+            "## What went wrong\n\n{}\n\n",
+            field(&report.root_cause)
         ));
     }
-
-    head_part.push_str("## How Traceway detected it\n\n");
-    head_part.push_str(&detection_table(input));
-    head_part.push_str("\n### Timeline\n\n");
-    head_part.push_str(&timeline(input));
-    if let Some(chart) = trend_chart(&input.facts.trend, input.facts.trend_is_sample) {
-        head_part.push_str("\n### Occurrence trend\n\n");
-        head_part.push_str(&chart);
-        head_part.push('\n');
-    }
-    if let Some(trace) = stack_trace(input) {
-        head_part.push('\n');
-        head_part.push_str(&trace);
-        head_part.push('\n');
-    }
-    if !input.facts.notes.is_empty() {
-        head_part.push_str("\nSome Traceway lookups failed while collecting these details:\n");
-        for note in &input.facts.notes {
-            head_part.push_str(&format!("- {}\n", one_line(note, 300)));
-        }
-    }
-
-    head_part.push_str(&format!(
-        "\n## Root cause analysis\n\n{}\n\n",
-        field(&report.root_cause)
-    ));
-    head_part.push_str(&format!("## Reasoning\n\n{}\n\n", field(&report.reasoning)));
 
     match input.kind {
         Kind::PullRequest => {
@@ -757,57 +800,108 @@ pub fn render(input: &ReportInput) -> String {
                 head_part.push_str("\n\n");
             }
             head_part.push_str(&format!(
-                "## Verification\n\n{}\n\n",
+                "### Verification\n\n{}\n\n",
                 field(&report.verification)
             ));
             if !report.next_steps.trim().is_empty() {
                 head_part.push_str(&format!(
-                    "## After merging\n\n{}\n\n",
+                    "### After merging\n\n{}\n\n",
                     field(&report.next_steps)
                 ));
             }
         }
         Kind::Issue => {
-            if !report.verification.trim().is_empty() {
+            if report.fix_summary.trim().is_empty() {
                 head_part.push_str(&format!(
-                    "## What was checked\n\n{}\n\n",
-                    field(&report.verification)
+                    "## Why it was not fixed\n\n{}\n\n",
+                    field(&report.why_not_fixed)
+                ));
+            } else {
+                head_part.push_str(&format!(
+                    "## Proposed fix\n\n{}\n\n### Why the agent did not make this change\n\n{}\n\n",
+                    field(&report.fix_summary),
+                    field(&report.why_not_fixed)
                 ));
             }
-            head_part.push_str(&format!(
-                "## Suggested next steps\n\n{}\n\n",
-                field(&report.next_steps)
-            ));
+            if !report.next_steps.trim().is_empty() {
+                head_part.push_str(&format!(
+                    "### Next steps\n\n{}\n\n",
+                    field(&report.next_steps)
+                ));
+            }
         }
     }
 
+    // Everything below backs up the sections above. It is folded, so the
+    // page stays short for a reader who already has what they need.
+    head_part.push_str("---\n\n## Investigation details\n\n");
+    let mut reasoning = String::new();
+    if !report.reasoning.trim().is_empty() {
+        reasoning.push_str(&field(&report.reasoning));
+    }
+    if input.kind == Kind::Issue && !report.verification.trim().is_empty() {
+        if !reasoning.is_empty() {
+            reasoning.push_str("\n\n");
+        }
+        reasoning.push_str(&format!(
+            "**What was checked**\n\n{}",
+            field(&report.verification)
+        ));
+    }
+    if !reasoning.is_empty() {
+        head_part.push_str(&details(
+            "Reasoning: what was checked and what was ruled out",
+            &reasoning,
+        ));
+        head_part.push_str("\n\n");
+    }
+    // With no analysis from the coding tool, what Traceway recorded is all
+    // there is, so it is shown unfolded.
+    head_part.push_str(&details_block(
+        "How Traceway detected it: the alert and its timeline",
+        &detection(input),
+        !has_cause,
+    ));
+    head_part.push_str("\n\n");
+
     let mut tail_part = String::new();
+    let mut run_summary = format!(
+        "Run details: {}, {}",
+        run.tool_label,
+        fmt_duration(run.finished_at - run.started_at)
+    );
+    if let Some(cost) = run.cost_usd {
+        run_summary.push_str(&format!(", ${cost:.2}"));
+    }
+    tail_part.push_str(&details(&run_summary, run_table(input).trim_end()));
+    tail_part.push_str("\n\n");
     let links = links(n, input.facts, input.server_url);
     if !links.items.is_empty() {
-        tail_part.push_str("## Links\n\n");
-        for (label, url) in &links.items {
-            tail_part.push_str(&format!("- [{label}]({url})\n"));
-        }
-        tail_part.push('\n');
+        let items: Vec<String> = links
+            .items
+            .iter()
+            .map(|(label, url)| format!("[{label}]({url})"))
+            .collect();
+        tail_part.push_str(&format!("{}\n\n", items.join(" · ")));
     }
-    tail_part.push_str("## Run details\n\n");
-    tail_part.push_str(&run_table(input));
-    tail_part.push_str(&format!("\n\n<!-- traceway-sre-agent key={} -->\n", n.key));
+    tail_part.push_str(&format!("<!-- traceway-sre-agent key={} -->\n", n.key));
 
     // Evidence fills whatever room is left under the host's size limit.
     let mut evidence_part = String::new();
     if !input.evidence.is_empty() {
-        evidence_part.push_str(
-            "## Evidence\n\nCaptured by the coding tool during the investigation. Expand an \
-             entry to see the exact command and output.\n\n",
-        );
+        const INTRO: &str = "Captured by the coding tool during the investigation. Expand an \
+                             entry to see the exact command and output.\n\n";
+        let mut blocks = String::new();
+        let mut shown = 0;
         let mut left_out = Vec::new();
         for item in input.evidence {
             let block = evidence_block(item);
             let used = head_part.len()
-                + evidence_part.len()
+                + INTRO.len()
+                + blocks.len()
                 + tail_part.len()
                 + block.len()
+                + EVIDENCE_WRAP_ROOM
                 + LEFT_OUT_NOTE_ROOM;
             if used > input.limit {
                 left_out.push(match item {
@@ -817,24 +911,31 @@ pub fn render(input: &ReportInput) -> String {
                 });
                 continue;
             }
-            evidence_part.push_str(&block);
-            evidence_part.push_str("\n\n");
+            blocks.push_str(&block);
+            blocks.push_str("\n\n");
+            shown += 1;
         }
         if !left_out.is_empty() {
-            evidence_part.push_str(&format!(
+            blocks.push_str(&format!(
                 "Left out to stay under the size limit: {}.\n\n",
                 left_out.join(", ")
             ));
         }
+        let summary = format!(
+            "Evidence: {shown} {} captured during the investigation",
+            if shown == 1 { "file" } else { "files" }
+        );
+        evidence_part.push_str(&details(&summary, format!("{INTRO}{blocks}").trim_end()));
+        evidence_part.push_str("\n\n");
     }
 
     let body = format!("{head_part}{evidence_part}{tail_part}");
     if body.len() > input.limit {
         // The analysis alone is over the limit. Keep the start and the footer.
-        let room = input.limit.saturating_sub(tail_part.len() + 200);
+        let room = input.limit.saturating_sub(tail_part.len() + 400);
         return format!(
             "{}\n\n[... the report was cut to fit the size limit ...]\n\n{tail_part}",
-            head(&head_part, room)
+            close_open_blocks(head(&head_part, room))
         );
     }
     body
@@ -918,10 +1019,10 @@ mod tests {
             status: "fixed".into(),
             key: "927eb0316311e138".into(),
             title: "Nil map write in rollup repair.".into(),
-            summary: "The repair job wrote to a nil map.".into(),
+            impact: "The nightly repair job crashed for every tenant.".into(),
             root_cause: "`repair.go:70` writes before init.".into(),
             reasoning: "Checked the trace and logs.".into(),
-            fix_summary: "Initialise the map.".into(),
+            fix_summary: "Initialise the map.\n\n- `repair.go`: one line.".into(),
             verification: "`go test ./...` passes.".into(),
             next_steps: "Watch the issue after deploy.".into(),
             confidence: "high".into(),
@@ -949,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_body_has_every_section() {
+    fn pull_request_body_reads_impact_then_cause_then_fix() {
         let (n, facts, report, run) = sample();
         let evidence = vec![
             Evidence::Text {
@@ -976,23 +1077,54 @@ mod tests {
             limit: 60_000,
         });
 
-        for section in [
-            "## Summary",
-            "## How Traceway detected it",
-            "### Timeline",
-            "### Occurrence trend",
-            "## Root cause analysis",
-            "## Reasoning",
-            "## The fix",
-            "## Verification",
-            "## After merging",
-            "## Evidence",
-            "## Links",
-            "## Run details",
-        ] {
-            assert!(body.contains(section), "missing {section}");
+        // The reader gets the impact, then the cause, then the fix. What
+        // backs them up comes after, in this order.
+        let order = [
+            "> Opened by the Traceway SRE agent in response to on-call page #42.",
+            "## Impact\n\nThe nightly repair job crashed for every tenant.",
+            "## What went wrong\n\n`repair.go:70` writes before init.",
+            "## The fix\n\nInitialise the map.",
+            "<summary>Files changed</summary>",
+            "### Verification\n\n`go test ./...` passes.",
+            "### After merging\n\nWatch the issue after deploy.",
+            "---\n\n## Investigation details",
+            "<summary>Reasoning: what was checked and what was ruled out</summary>",
+            "<details>\n<summary>How Traceway detected it: the alert and its timeline</summary>",
+            "**Timeline**",
+            "**Occurrence trend**",
+            "<summary>Stack trace of the latest occurrence</summary>",
+            "<summary>Evidence: 2 files captured during the investigation</summary>",
+            "<summary>Run details: Claude Code, 12m 3s, $1.23</summary>",
+            "[Issue in Traceway](https://cloud.tracewayapp.com/issues/927eb0316311e138",
+            "<!-- traceway-sre-agent key=927eb0316311e138 -->",
+        ];
+        let mut from = 0;
+        for part in order {
+            let at = body[from..]
+                .find(part)
+                .unwrap_or_else(|| panic!("missing or out of order: {part}\n{body}"));
+            from += at + part.len();
         }
+        // Only the three sections and the fold of details are top level.
+        let top_level: Vec<&str> = body.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            top_level,
+            [
+                "## Impact",
+                "## What went wrong",
+                "## The fix",
+                "## Investigation details"
+            ]
+        );
+        assert_eq!(
+            body.matches("<details").count(),
+            body.matches("</details>").count()
+        );
+        assert!(body.contains(
+            "On-call page: acknowledged after this pull request was opened.\n\n## Impact"
+        ));
         assert!(!body.contains("## Why it was not fixed"));
+        assert!(!body.contains("## Proposed fix"));
         assert!(body.contains("on-call page #42"));
         assert!(body.contains("| **Occurrences** | 9 |"));
         assert!(body.contains("xychart-beta"));
@@ -1018,11 +1150,60 @@ mod tests {
     }
 
     #[test]
-    fn issue_body_explains_why() {
+    fn issue_body_follows_the_same_pattern() {
         let (n, facts, mut report, run) = sample();
         report.status = "not_fixed".into();
         report.why_not_fixed = "The timeout is in ClickHouse, not in this repo.".into();
+        report.fix_summary = "Raise the ClickHouse query timeout to 30 s.".into();
+        report.verification = "Read the slow query log.".into();
+        let issue = |report: &AgentReport| {
+            render(&ReportInput {
+                kind: Kind::Issue,
+                notification: &n,
+                project_name: "Traceway BE",
+                server_url: "https://cloud.tracewayapp.com",
+                facts: &facts,
+                report,
+                run: &run,
+                evidence: &[],
+                diff_stat: "",
+                limit: 60_000,
+            })
+        };
+        let body = issue(&report);
+        let top_level: Vec<&str> = body.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            top_level,
+            [
+                "## Impact",
+                "## What went wrong",
+                "## Proposed fix",
+                "## Investigation details"
+            ]
+        );
+        assert!(body.contains(
+            "## Proposed fix\n\nRaise the ClickHouse query timeout to 30 s.\n\n\
+             ### Why the agent did not make this change\n\nThe timeout is in ClickHouse"
+        ));
+        assert!(body.contains("### Next steps\n\nWatch the issue after deploy."));
+        // What was checked backs up the analysis, so it is folded with it.
+        assert!(body.contains("Checked the trace and logs.\n\n**What was checked**\n\nRead the"));
+        assert!(!body.contains("## The fix"));
+        assert!(!body.contains("### Verification"));
+        assert!(!body.contains("<summary>Evidence"));
+        assert!(body.contains("finished without a fix"));
+
+        // Nothing to propose: the reason takes the place of the fix.
         report.fix_summary.clear();
+        let body = issue(&report);
+        assert!(body.contains("## Why it was not fixed\n\nThe timeout is in ClickHouse"));
+        assert!(!body.contains("## Proposed fix"));
+    }
+
+    #[test]
+    fn a_failed_run_shows_what_traceway_recorded() {
+        let (n, facts, _, run) = sample();
+        let report = AgentReport::agent_failed(&n.key, "New error", "timed out after 45 minutes");
         let body = render(&ReportInput {
             kind: Kind::Issue,
             notification: &n,
@@ -1035,11 +1216,12 @@ mod tests {
             diff_stat: "",
             limit: 60_000,
         });
-        assert!(body.contains("## Why it was not fixed\n\nThe timeout is in ClickHouse"));
-        assert!(body.contains("## Suggested next steps"));
-        assert!(!body.contains("## The fix"));
-        assert!(!body.contains("## Evidence"));
-        assert!(body.contains("finished without a fix"));
+        // No empty headings, and the detection facts are not folded away.
+        assert!(!body.contains("## What went wrong"));
+        assert!(!body.contains("_Not provided._"));
+        assert!(body.contains("## Why it was not fixed\n\nThe coding agent run failed"));
+        assert!(body.contains("<details open>\n<summary>How Traceway detected it"));
+        assert!(body.contains("| **Occurrences** | 9 |"));
     }
 
     #[test]
@@ -1055,7 +1237,11 @@ mod tests {
             "Traceway alert not auto-fixed: New error @everyone [traceway 927eb0316311e138]"
         );
         let message = commit_message(&report, &n);
-        assert!(message.starts_with("fix: Nil map write in rollup repair\n\n"));
+        assert!(message.starts_with(
+            "fix: Nil map write in rollup repair\n\n\
+             The nightly repair job crashed for every tenant.\n\n\
+             Initialise the map.\n\nTraceway-Issue:"
+        ));
         assert!(message.contains("Traceway-Issue: 927eb0316311e138"));
     }
 
@@ -1086,7 +1272,11 @@ mod tests {
         assert!(body.contains("item 0"));
         assert!(body.contains("Left out to stay under the size limit"));
         assert!(body.contains("`11.txt`"));
-        assert!(body.contains("## Run details"));
+        assert!(body.contains("<summary>Run details"));
+        assert_eq!(
+            body.matches("<details").count(),
+            body.matches("</details>").count()
+        );
     }
 
     #[test]
@@ -1121,7 +1311,7 @@ mod tests {
         assert!(body.contains("Left out to stay under the size limit"));
         // Running out of room for evidence must not cut the analysis.
         assert!(!body.contains("the report was cut"), "{body}");
-        assert!(body.contains("## Verification"));
+        assert!(body.contains("### Verification"));
     }
 
     #[test]
@@ -1148,10 +1338,10 @@ mod tests {
             let end = body.find(to).unwrap();
             body[start..end].to_string()
         };
-        let cause = section("## Root cause analysis", "## Reasoning");
+        let cause = section("## What went wrong", "## The fix");
         assert_eq!(cause.matches("```").count(), 2, "fence left open");
         assert!(cause.contains("truncated to fit"));
-        let reasoning = section("## Reasoning", "## The fix");
+        let reasoning = section("<summary>Reasoning", "<summary>How Traceway detected it");
         assert_eq!(reasoning.matches("~~~").count(), 2, "fence left open");
 
         assert_eq!(open_fence("a\n```go\nx\n```\nb"), None);
@@ -1162,6 +1352,38 @@ mod tests {
         );
         assert_eq!(open_fence("```inline``` is a code span"), None);
         assert_eq!(field("done\n\n```\nok\n```"), "done\n\n```\nok\n```");
+    }
+
+    #[test]
+    fn a_cut_report_keeps_its_footer_readable() {
+        let (n, facts, mut report, run) = sample();
+        report.reasoning = format!("Checked:\n\n```text\n{}", "line\n".repeat(2_000));
+        let limit = 6_000;
+        let body = render(&ReportInput {
+            kind: Kind::PullRequest,
+            notification: &n,
+            project_name: "P",
+            server_url: "https://t",
+            facts: &facts,
+            report: &report,
+            run: &run,
+            evidence: &[],
+            diff_stat: "",
+            limit,
+        });
+        assert!(body.len() <= limit);
+        let (cut, footer) = body
+            .split_once("[... the report was cut to fit the size limit ...]")
+            .expect("the report was not cut");
+        // The cut went through a code block inside a folded block. Both are
+        // closed, so the footer is neither code nor folded into the reasoning.
+        assert_eq!(open_fence(cut), None);
+        assert_eq!(
+            cut.matches("<details").count(),
+            cut.matches("</details>").count()
+        );
+        assert!(footer.contains("<summary>Run details"));
+        assert!(footer.contains("<!-- traceway-sre-agent key=927eb0316311e138 -->"));
     }
 
     #[test]

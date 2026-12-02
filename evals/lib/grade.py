@@ -18,25 +18,42 @@ import shutil
 import subprocess
 from pathlib import Path
 
-# Headings the daemon writes into a pull request or issue body, in
-# src/report.rs. Used to cut the body into sections.
+# Section names the daemon writes into a pull request or issue body, in
+# src/report.rs. Used to cut the body into sections. A section starts at a
+# `##` or `###` heading, or at the `<summary>` of a folded block, which reads
+# `Name` or `Name: a few words about it`.
 BODY_HEADINGS = [
-    "Summary",
-    "Why it was not fixed",
-    "How Traceway detected it",
-    "Root cause analysis",
-    "Reasoning",
+    "Impact",
+    "What went wrong",
     "The fix",
+    "Proposed fix",
     "Verification",
+    "Why the agent did not make this change",
+    "Why it was not fixed",
     "After merging",
+    "Next steps",
+    "Investigation details",
+    "Reasoning",
+    "How Traceway detected it",
+    "Evidence",
+    "Run details",
+    # Bodies written before the report led with the impact. Kept so that a
+    # saved run can still be regraded.
+    "Summary",
+    "Root cause analysis",
     "What was checked",
     "Suggested next steps",
-    "Evidence",
     "Links",
-    "Run details",
 ]
 # Sections whose text comes from the coding tool's report.
-ANALYSIS_SECTIONS = ["Summary", "Root cause analysis", "Reasoning", "The fix"]
+ANALYSIS_SECTIONS = [
+    "Impact",
+    "What went wrong",
+    "The fix",
+    "Reasoning",
+    "Summary",
+    "Root cause analysis",
+]
 EVIDENCE_SECTIONS = ANALYSIS_SECTIONS + ["Verification", "Evidence"]
 
 # Checks that need the bare remote or the scratch folder. A regrade of a saved results folder cannot repeat them, so it
@@ -74,13 +91,26 @@ def git(bare: Path, *args: str) -> str:
 # ------------------------------------------------------------ parsing
 
 
+def section_name(line: str) -> str | None:
+    """The section a line of the body starts, if it starts one."""
+    if line.startswith(("## ", "### ")):
+        return line.lstrip("#").strip()
+    if line.startswith("<summary>") and line.endswith("</summary>"):
+        return line[len("<summary>") : -len("</summary>")].split(":")[0].strip()
+    return None
+
+
 def body_sections(body: str) -> dict[str, str]:
-    """Cut a report body at the headings the daemon writes."""
+    """Cut a report body at the sections the daemon writes."""
     sections: dict[str, str] = {}
     current, lines = None, []
     for line in body.splitlines():
-        heading = line[3:].strip() if line.startswith("## ") else None
+        heading = section_name(line)
         if heading in BODY_HEADINGS and heading not in sections:
+            # The `<details>` line above a `<summary>` opens the new section's
+            # block. It is not part of the section that ends here.
+            if line.startswith("<summary>") and lines and lines[-1].startswith("<details"):
+                lines.pop()
             if current:
                 sections[current] = "\n".join(lines).strip()
             current, lines = heading, []

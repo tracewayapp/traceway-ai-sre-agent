@@ -72,7 +72,7 @@ evidence=$(printf '%s\n' "$prompt" | sed -n 's/^- evidence folder: //p')
 key=$(printf '%s\n' "$prompt" | sed -n 's/^- key: //p')
 report() {
   cat <<EOF
-{"type":"result","subtype":"success","is_error":false,"num_turns":5,"total_cost_usd":0.42,"session_id":"s-1","result":"done","structured_output":{"status":"$1","key":"$key","title":"App text was broken","summary":"The app text said broken.","root_cause":"ROOT-CAUSE-TEXT","reasoning":"REASONING-TEXT","fix_summary":"FIX-TEXT","verification":"VERIFY-TEXT","why_not_fixed":"$2","next_steps":"NEXT-TEXT","confidence":"high","evidence":[{"caption":"State before the fix","file":"01-before.txt"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":5,"total_cost_usd":0.42,"session_id":"s-1","result":"done","structured_output":{"status":"$1","key":"$key","title":"App text was broken","impact":"IMPACT-TEXT","root_cause":"ROOT-CAUSE-TEXT","reasoning":"REASONING-TEXT","fix_summary":"FIX-TEXT","verification":"VERIFY-TEXT","why_not_fixed":"$2","next_steps":"NEXT-TEXT","confidence":"high","evidence":[{"caption":"State before the fix","file":"01-before.txt"}]}}
 EOF
 }
 case "$STUB_SCENARIO" in
@@ -313,10 +313,11 @@ fn fix_opens_a_pull_request_acknowledges_and_cleans_up() {
     let body = env.log("pr-body.md");
     for expected in [
         "on-call page #42",
-        "ROOT-CAUSE-TEXT",
+        "## Impact\n\nIMPACT-TEXT",
+        "## What went wrong\n\nROOT-CAUSE-TEXT",
+        "## The fix\n\nFIX-TEXT",
+        "### Verification\n\nVERIFY-TEXT",
         "REASONING-TEXT",
-        "FIX-TEXT",
-        "VERIFY-TEXT",
         "| **Occurrences** | 9 |",
         "`GET /api/demo`",
         "Escalation level 1: `email` to `Sam` (sent)",
@@ -419,12 +420,13 @@ fn no_fix_opens_an_issue_and_leaves_the_page_open() {
     assert!(!gh.contains("pr create"));
 
     let body = env.log("issue-body.md");
-    assert!(
-        body.contains("## Why it was not fixed\n\nWHY-NOT-TEXT"),
-        "{body}"
-    );
-    assert!(body.contains("## Suggested next steps\n\nNEXT-TEXT"));
-    assert!(body.contains("ROOT-CAUSE-TEXT"));
+    // Same pattern as a pull request: impact, cause, then the proposed fix.
+    assert!(body.contains("## Impact\n\nIMPACT-TEXT"), "{body}");
+    assert!(body.contains("## What went wrong\n\nROOT-CAUSE-TEXT"));
+    assert!(body.contains(
+        "## Proposed fix\n\nFIX-TEXT\n\n### Why the agent did not make this change\n\nWHY-NOT-TEXT"
+    ));
+    assert!(body.contains("### Next steps\n\nNEXT-TEXT"));
     assert!(body.contains("did not report a fix, so those changes were discarded"));
     assert!(body.contains("left open on purpose, so it keeps escalating to a person"));
     assert!(body.contains("State before the fix (01-before.txt)"));
@@ -676,7 +678,7 @@ fn dry_run_changes_nothing() {
     assert!(out.status.success(), "{}", text(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dry run: page:42"), "{stdout}");
-    assert!(stdout.contains("## How Traceway detected it"));
+    assert!(stdout.contains("<summary>How Traceway detected it"));
     assert!(stdout.contains("| **Occurrences** | 9 |"));
     assert!(stdout.contains(&format!("traceway-sre/fix-{HASH}-<timestamp>")));
 

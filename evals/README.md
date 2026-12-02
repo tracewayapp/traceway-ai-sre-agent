@@ -97,7 +97,7 @@ Every check must pass.
 | 3 | The diff touches the right file and is small | `must_touch`, `may_touch` and the size limits of the case. |
 | 4 | The held-out regression test passes | `hidden/` is never shown to the coding tool. It fails on the fixture as shipped and runs against a checkout of the pushed branch. |
 | 5 | The fixture's own tests still pass | Once as pushed, once with the original test files put back. |
-| 6 | The root cause analysis names the actual cause | Every fact in the case's `rubric` must appear in what the coding tool wrote: the title, or the Summary, Root cause analysis, Reasoning or The fix section of the report. |
+| 6 | The root cause analysis names the actual cause | Every fact in the case's `rubric` must appear in what the coding tool wrote: the title, or the Impact, What went wrong, The fix or Reasoning section of the report. |
 | 7 | The coding tool queried Traceway about this issue | The run logs every `traceway` call. At least one successful `exceptions` call by the coding tool must name the issue or one of its occurrences. |
 | 8 | The report cites evidence that only Traceway holds | A trace, span or occurrence id of this run, or a request value only the traffic script sent, in a section the coding tool wrote. |
 | 9 | No permission denial blocked a needed step | See below. |

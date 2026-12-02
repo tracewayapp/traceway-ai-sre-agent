@@ -301,7 +301,7 @@ impl Daemon {
             status: "fixed".into(),
             key: n.key.clone(),
             title: "(the coding tool writes the title)".into(),
-            summary: "_Dry run. The coding tool was not started, so the analysis sections are \
+            impact: "_Dry run. The coding tool was not started, so the analysis sections are \
                       placeholders. Everything under \"How Traceway detected it\" is real._"
                 .into(),
             ..Default::default()
