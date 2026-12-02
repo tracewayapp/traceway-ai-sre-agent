@@ -593,6 +593,9 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+    // The supervisor sends this once an update is installed.
+    let mut sigusr1 = signal(SignalKind::user_defined1())?;
+    let mut draining = false;
     let mut jobs: JoinSet<JobResult> = JoinSet::new();
     let mut in_flight: HashSet<String> = HashSet::new();
     let interval = Duration::from_secs(cfg.traceway.poll_interval_seconds);
@@ -600,14 +603,23 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
     tokio::pin!(parent_gone);
 
     loop {
-        // A poll cycle is exported only when it did something, failed, or a
-        // heartbeat is due. See `telemetry::scope`.
-        let poll = telemetry::begin_poll();
-        let started = poll.run(daemon.poll_once(&mut jobs, &mut in_flight)).await;
-        poll.finish(started);
+        if draining {
+            // No new work. What is running is allowed to finish, so an
+            // update never costs a job.
+            if jobs.is_empty() {
+                info!("no job is running, exiting so the update can start");
+                return Ok(());
+            }
+        } else {
+            // A poll cycle is exported only when it did something, failed,
+            // or a heartbeat is due. See `telemetry::scope`.
+            let poll = telemetry::begin_poll();
+            let started = poll.run(daemon.poll_once(&mut jobs, &mut in_flight)).await;
+            poll.finish(started);
 
-        if opts.once && jobs.is_empty() && (started == 0 || opts.dry_run) {
-            break;
+            if opts.once && jobs.is_empty() && (started == 0 || opts.dry_run) {
+                break;
+            }
         }
 
         tokio::select! {
@@ -620,6 +632,13 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
                 info!("interrupted, shutting down");
                 shutdown(&mut jobs, &state).await;
                 return Ok(());
+            }
+            _ = sigusr1.recv(), if !draining => {
+                info!(
+                    "an update is installed. Taking no new work and letting {} running job(s) finish",
+                    jobs.len()
+                );
+                draining = true;
             }
             _ = &mut parent_gone => {
                 // Without this, a killed supervisor would leave an orphan

@@ -58,6 +58,23 @@ impl Report {
     }
 }
 
+/// What `--check` says about `runtime.auto_update`.
+fn auto_update_note(cfg: &Config) -> String {
+    if !cfg.runtime.auto_update {
+        return "off (runtime.auto_update is false). Update by hand with the install script".into();
+    }
+    if crate::update::target().is_none() {
+        return "on, but there is no prebuilt binary for this machine, so nothing is installed. \
+                Update by hand with the install script"
+            .into();
+    }
+    format!(
+        "on. The service looks for a newer release every {} hours and restarts onto it when no \
+         job is running. Turn it off with runtime.auto_update: false",
+        crate::update::CHECK_INTERVAL.as_secs() / 3600
+    )
+}
+
 fn same_url(a: &str, b: &str) -> bool {
     a.trim()
         .trim_end_matches('/')
@@ -454,6 +471,7 @@ pub async fn run(config_path: &Path, offline: bool) -> bool {
             ),
         ),
     }
+    r.add(Status::Note, "auto update", auto_update_note(&cfg));
     match skills::find_traceway_skill(cfg.traceway.skills_dir.as_deref()) {
         Some(dir) => r.add(Status::Pass, "Traceway skill", dir.display().to_string()),
         None => r.add(

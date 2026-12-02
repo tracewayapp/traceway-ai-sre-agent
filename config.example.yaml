@@ -177,6 +177,14 @@ runtime:
   # Keep the worktree of a failed job for inspection instead of deleting it.
   keep_failed_worktrees: false
 
+  # Keep the agent itself up to date. Three times a day the service asks
+  # GitHub for the latest release. A newer one is downloaded, checked against
+  # the sha256 published with it, and installed over the running binary. The
+  # service restarts onto it as soon as no job is running, so an update never
+  # interrupts a fix. Set to false to update by hand with the install script.
+  # Only the service (`service install` or `supervise`) updates itself.
+  auto_update: true
+
 # Optional. Send the agent's own telemetry to Traceway over OpenTelemetry:
 # every job as a trace, the daemon's log lines, failures and crashes as
 # issues, and the coding tool's conversation as AI traces. Leave the section

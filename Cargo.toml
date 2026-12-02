@@ -11,6 +11,8 @@ anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+# Auto update: unpack a release archive and check its sha256.
+flate2 = "1"
 libc = "0.2"
 # Telemetry export to Traceway: OTLP over HTTP/protobuf only (no gRPC).
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs", "internal-logs"] }
@@ -18,18 +20,19 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "logs", "http-proto", "reqwest-blocking-client", "gzip-http", "internal-logs"] }
 opentelemetry-appender-tracing = "0.33"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 which = "7"
 
 [dev-dependencies]
-flate2 = "1"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "testing"] }
 prost = "0.14"

@@ -15,6 +15,7 @@ mod state;
 mod supervisor;
 mod telemetry;
 mod traceway;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -281,6 +282,10 @@ fn main() -> ExitCode {
     let code = runtime.block_on(run(cli, config_path));
     drop(runtime);
     telemetry.shutdown();
+    // After an update, the new binary takes over from here and this never
+    // returns. If it cannot start, the failure exit code makes the service
+    // manager start the supervisor again.
+    supervisor::restart_if_updated();
     code
 }
 
@@ -315,15 +320,19 @@ async fn run(cli: Cli, config_path: PathBuf) -> ExitCode {
         }
         Command::Supervise => {
             // Fail fast on a broken config instead of looping on it.
-            if let Err(code) = load_config(&config_path) {
-                return code;
-            }
+            let cfg = match load_config(&config_path) {
+                Ok(cfg) => cfg,
+                Err(code) => return code,
+            };
             if cli.once || cli.dry_run {
                 error!("--once and --dry-run belong to `run`, not `supervise`");
                 return ExitCode::from(2);
             }
-            match supervisor::supervise(&config_path, cli.verbose).await {
-                Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            let auto_update = cfg.runtime.auto_update.then(update::Plan::from_env);
+            match supervisor::supervise(&config_path, cli.verbose, auto_update).await {
+                Ok(supervisor::Exit::Code(code)) => ExitCode::from(code.clamp(0, 255) as u8),
+                // `main` starts the new binary once telemetry is flushed.
+                Ok(supervisor::Exit::Restart) => ExitCode::FAILURE,
                 Err(err) => {
                     error!("{err:#}");
                     ExitCode::FAILURE

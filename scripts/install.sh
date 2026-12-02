@@ -157,6 +157,7 @@ Next steps for a new install:
 
 "${BIN} help" lists every command.
 
-After an update, run "${BIN} service install" again so the running service
-restarts on the new binary.
+After an update by hand, run "${BIN} service install" again so the running
+service restarts on the new binary. From then on the service updates itself,
+unless runtime.auto_update is false in the config.
 EOF

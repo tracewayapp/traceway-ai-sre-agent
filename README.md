@@ -229,8 +229,24 @@ traceway-sre-agent service uninstall   # stop and remove it
 Its log is at `~/.local/state/traceway-sre-agent/logs/service.log`.
 
 After you edit or move the config file, let active jobs finish, then run
-`traceway-sre-agent service install` again to load it. To update the agent itself, rerun the
-[install command](#install), then rerun `traceway-sre-agent service install`.
+`traceway-sre-agent service install` again to load it.
+
+### Updates
+
+The service keeps itself up to date. Three times a day it asks GitHub for the latest release. A
+newer one is downloaded, checked against the sha256 published with it, and installed over the
+running binary. The service then restarts onto it as soon as no job is running, so an update never
+interrupts a fix. The service log says when it happened.
+
+To turn it off:
+
+```yaml
+runtime:
+  auto_update: false
+```
+
+To update by hand, rerun the [install command](#install), then rerun
+`traceway-sre-agent service install`. A worker started by hand with `run` never updates itself.
 
 `traceway-sre-agent help` lists every command.
 
