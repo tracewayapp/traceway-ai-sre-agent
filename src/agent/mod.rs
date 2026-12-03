@@ -1,8 +1,9 @@
-//! Coding tool abstraction. Claude Code and Codex both take a prompt, work
-//! in a directory, and hand back the same structured report.
+//! Coding tool abstraction. Claude Code, Codex and OpenCode all take a
+//! prompt, work in a directory, and hand back the same structured report.
 
 pub mod claude;
 pub mod codex;
+pub mod opencode;
 pub mod prompt;
 pub mod skills;
 
@@ -54,6 +55,34 @@ pub struct AgentRequest {
     pub log_path: PathBuf,
     /// Folders a sandboxed tool needs write access to beyond the above.
     pub sandbox_writable: Vec<PathBuf>,
+    /// JSON Schema of the final answer, for a task. `None` asks for the fix
+    /// report.
+    pub answer_schema: Option<Value>,
+    /// Who watches the run: the transcript, the hooks and the spool the
+    /// shims write to. Empty for a run nobody watches.
+    pub observe: crate::observe::ObserveSpec,
+}
+
+impl AgentRequest {
+    /// The schema the tool's final message has to match.
+    pub fn output_schema(&self) -> Value {
+        self.answer_schema.clone().unwrap_or_else(report_schema)
+    }
+
+    /// Start watching this run, when a transcript or a hook asks for it.
+    /// Failing to set that up must never fail the run.
+    pub fn observer(&self, cfg: &AgentConfig) -> Option<Arc<crate::observe::Observer>> {
+        if self.observe.is_empty() {
+            return None;
+        }
+        match crate::observe::Observer::start(&self.observe, cfg, &self.prompt) {
+            Ok(observer) => Some(observer),
+            Err(err) => {
+                tracing::warn!("this run is not recorded: {err:#}");
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -146,6 +175,8 @@ pub enum FailureKind {
     BudgetExceeded,
     /// Finished, but the report is missing or does not parse.
     BadReport,
+    /// Ended by a hook that asked for the run to stop.
+    Stopped,
 }
 
 impl FailureKind {
@@ -157,6 +188,7 @@ impl FailureKind {
             FailureKind::StoppedEarly => "CodingToolStoppedEarly",
             FailureKind::BudgetExceeded => "CodingToolBudgetExceeded",
             FailureKind::BadReport => "CodingToolBadReport",
+            FailureKind::Stopped => "CodingToolStoppedByHook",
         }
     }
 }
@@ -202,6 +234,9 @@ impl std::error::Error for AgentFailure {}
 #[derive(Debug, Clone)]
 pub struct AgentRun {
     pub report: AgentReport,
+    /// The final answer of a task: the object its `answer_schema` asked for.
+    /// `None` for a fix job, whose answer is the report.
+    pub answer: Option<Value>,
     pub cost_usd: Option<f64>,
     pub turns: Option<u64>,
     pub session_id: Option<String>,
@@ -225,7 +260,19 @@ pub fn build(cfg: &AgentConfig) -> Arc<dyn CodingAgent> {
     match cfg.tool {
         ToolKind::ClaudeCode => Arc::new(claude::ClaudeCode::new(cfg)),
         ToolKind::Codex => Arc::new(codex::Codex::new(cfg)),
+        ToolKind::OpenCode => Arc::new(opencode::OpenCode::new(cfg)),
     }
+}
+
+/// The prompt with the answer's JSON schema appended, for a tool that does
+/// not enforce one: the model still knows the shape its answer must have.
+pub fn prompt_with_schema(request: &AgentRequest) -> String {
+    let schema = serde_json::to_string_pretty(&request.output_schema()).unwrap_or_default();
+    format!(
+        "{}\nWrite the answer as one JSON object that matches this JSON schema, with no \
+         text before or after it:\n\n```json\n{schema}\n```\n",
+        request.prompt
+    )
 }
 
 pub fn timeout(cfg: &AgentConfig) -> Duration {
@@ -291,7 +338,7 @@ pub fn report_schema() -> Value {
 pub fn parse_report(value: &Value) -> Result<AgentReport> {
     let object = match value {
         Value::Object(_) => value.clone(),
-        Value::String(text) => extract_json_object(text)
+        Value::String(text) => extract_json_object(text, &required_keys(&report_schema()))
             .context("the coding tool's final message holds no JSON report")?,
         _ => bail!("the coding tool returned no report"),
     };
@@ -303,21 +350,150 @@ pub fn parse_report(value: &Value) -> Result<AgentReport> {
     Ok(report)
 }
 
-fn extract_json_object(text: &str) -> Option<Value> {
+/// Decode the final answer of a task: one JSON object, given as a value or
+/// as text that holds it. `required` are the schema's required keys, which
+/// tell the answer from a fragment of it.
+pub fn parse_answer(value: &Value, required: &[String]) -> Result<Value> {
+    match value {
+        Value::Object(_) => Ok(value.clone()),
+        Value::String(text) => extract_json_object(text, required)
+            .context("the coding tool's final message holds no JSON answer"),
+        _ => bail!("the coding tool returned no answer"),
+    }
+}
+
+/// What the tool's final message decodes to: the fix report, or the answer
+/// of a task.
+pub fn parse_output(request: &AgentRequest, value: &Value) -> Result<(AgentReport, Option<Value>)> {
+    if request.answer_schema.is_some() {
+        let required = required_keys(&request.output_schema());
+        return Ok((
+            AgentReport::default(),
+            Some(parse_answer(value, &required)?),
+        ));
+    }
+    Ok((parse_report(value)?, None))
+}
+
+/// How a run ended, for the transcript: `(kind, message)` of the failure.
+pub fn failure_parts(err: &anyhow::Error) -> (String, String) {
+    let failure = crate::telemetry::run_failure(err);
+    (failure.kind, failure.message)
+}
+
+/// The JSON object in a tool's final message. A model told to answer with
+/// JSON (rather than held to a schema by its tool) often wraps it in prose:
+/// a sentence first, a fence around it, a note after it, braces and fences of
+/// its own in that prose. Tried in order: the whole message, each fenced
+/// block from the last, then of every complete object starting at any `{`
+/// the one holding the most required keys (the longest on a tie), never one
+/// that holds none of them, so a fragment such as one evidence item does not
+/// pass for the answer. Each try is repeated with raw line breaks and tabs
+/// inside strings escaped, a slip that changes nothing the answer says.
+fn extract_json_object(text: &str, required: &[String]) -> Option<Value> {
     let trimmed = text.trim();
-    if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+    if let Some(value) = whole_object(trimmed) {
         return Some(value);
     }
-    // Fall back to the outermost braces, which covers fenced or prefixed JSON.
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
+    for block in fenced_blocks(trimmed).into_iter().rev() {
+        if let Some(value) = whole_object(block.trim()) {
+            return Some(value);
+        }
     }
-    match serde_json::from_str::<Value>(&trimmed[start..=end]) {
+    best_object(&[trimmed, &escape_raw_controls(trimmed)], required)
+}
+
+/// The top-level keys a schema requires.
+fn required_keys(schema: &Value) -> Vec<String> {
+    schema["required"]
+        .as_array()
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn whole_object(text: &str) -> Option<Value> {
+    let parse = |t: &str| match serde_json::from_str::<Value>(t) {
         Ok(value @ Value::Object(_)) => Some(value),
         _ => None,
+    };
+    parse(text).or_else(|| parse(&escape_raw_controls(text)))
+}
+
+/// The contents of every ``` fence, in order.
+fn fenced_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let after = &rest[open + 3..];
+        // The info string (`json`) ends the opening line.
+        let Some(line_end) = after.find('\n') else {
+            break;
+        };
+        let body = &after[line_end + 1..];
+        let Some(close) = body.find("```") else { break };
+        blocks.push(&body[..close]);
+        rest = &body[close + 3..];
     }
+    blocks
+}
+
+/// Of the JSON objects that start at some `{` of any of the texts and parse
+/// completely, the one with the most required keys, then the longest.
+fn best_object(texts: &[&str], required: &[String]) -> Option<Value> {
+    let mut best: Option<(usize, usize, Value)> = None;
+    for text in texts {
+        for (i, _) in text.match_indices('{') {
+            let mut stream = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
+            if let Some(Ok(value @ Value::Object(_))) = stream.next() {
+                let keys = required
+                    .iter()
+                    .filter(|k| value.get(k.as_str()).is_some())
+                    .count();
+                let len = stream.byte_offset();
+                if keys > 0
+                    && best
+                        .as_ref()
+                        .is_none_or(|(bk, bl, _)| (keys, len) > (*bk, *bl))
+                {
+                    best = Some((keys, len, value));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, value)| value)
+}
+
+/// Escape control characters that sit raw inside JSON strings.
+fn escape_raw_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            } else if (c as u32) < 0x20 {
+                match c {
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push_str(&format!("\\u{:04x}", c as u32)),
+                }
+                continue;
+            }
+        } else if c == '"' {
+            in_string = true;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Write the raw tool output where a human can find it after the job dir
@@ -346,6 +522,46 @@ pub fn path_with_prefix(prefix: &std::path::Path) -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_answer_in_prose_around_it() {
+        let want = serde_json::json!({"category": "database", "note": "a {b}"});
+        let cases = [
+            // Braces in the prose before the answer.
+            "I ran `jq '.data[] | {hash: .h}'`. Here it is:\n```json\n{\"category\": \"database\", \"note\": \"a {b}\"}\n```",
+            // A second object and more braces after it.
+            "{\"category\": \"database\", \"note\": \"a {b}\"}\n\nAlso: {\"x\": 1} and `{y}`",
+            // A raw line break inside a string.
+            "```json\n{\"category\": \"database\", \"note\": \"a {b}\"}\n```",
+        ];
+        let required = vec!["category".to_string(), "report".to_string()];
+        for text in cases {
+            assert_eq!(
+                parse_answer(&Value::String(text.into()), &required).unwrap(),
+                want,
+                "{text}"
+            );
+        }
+        let raw =
+            Value::String("{\"category\": \"database\", \"note\": \"line one\nline two\"}".into());
+        assert_eq!(
+            parse_answer(&raw, &required).unwrap()["note"],
+            "line one\nline two"
+        );
+        // A report with a fence of its own and a raw line break: the fenced
+        // block is cut short, and the nested locus must not pass for it.
+        let fenced = Value::String(
+            "Done.\n```json\n{\"category\": \"database\", \"locus\": {\"span\": \"x\"}, \"report\": \"see\n```sql\nSELECT 1\n```\"}\n```".into(),
+        );
+        assert_eq!(
+            parse_answer(&fenced, &required).unwrap()["category"],
+            "database"
+        );
+        // A broken answer yields nothing, not its nested object.
+        let broken =
+            Value::String("{\"category\": \"a \"b\" c\", \"locus\": {\"span\": \"x\"}}".into());
+        assert!(parse_answer(&broken, &required).is_err());
+    }
 
     #[test]
     fn schema_requires_every_property() {

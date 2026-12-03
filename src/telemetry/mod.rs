@@ -20,6 +20,7 @@ mod config;
 mod contract_tests;
 mod export;
 pub mod genai;
+pub use codex_stream::tool_of as codex_tool;
 mod recorder;
 mod scope;
 #[cfg(test)]

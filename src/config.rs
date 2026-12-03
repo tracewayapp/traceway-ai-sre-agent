@@ -18,6 +18,9 @@ pub struct Config {
     /// Where the agent sends its own traces and logs. Off when absent.
     #[serde(default)]
     pub telemetry: Option<crate::telemetry::TelemetryConfig>,
+    /// Commands run on what the coding tool does. See `observe`.
+    #[serde(default)]
+    pub hooks: Vec<crate::observe::HookConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -26,6 +29,8 @@ pub enum ToolKind {
     ClaudeCode,
     #[serde(rename = "codex")]
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl ToolKind {
@@ -33,6 +38,16 @@ impl ToolKind {
         match self {
             ToolKind::ClaudeCode => "Claude Code",
             ToolKind::Codex => "Codex",
+            ToolKind::OpenCode => "OpenCode",
+        }
+    }
+
+    /// The name the transcript and the config use.
+    pub fn id(&self) -> &'static str {
+        match self {
+            ToolKind::ClaudeCode => "claude-code",
+            ToolKind::Codex => "codex",
+            ToolKind::OpenCode => "opencode",
         }
     }
 
@@ -40,6 +55,7 @@ impl ToolKind {
         match self {
             ToolKind::ClaudeCode => "claude",
             ToolKind::Codex => "codex",
+            ToolKind::OpenCode => "opencode",
         }
     }
 }
@@ -74,6 +90,12 @@ pub struct AgentConfig {
     /// Extra raw arguments appended to the coding tool command line.
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Codex only: `false` leaves out `--output-schema` and puts the answer's
+    /// JSON schema in the prompt instead. Some providers reached through a
+    /// custom model provider constrain every response to the schema, so the
+    /// model can never call a tool; this keeps their tools working.
+    #[serde(default = "default_true")]
+    pub structured_output: bool,
     /// Override the binary name or path.
     #[serde(default)]
     pub binary: Option<String>,
@@ -438,6 +460,18 @@ impl Config {
         }
         if self.projects.is_empty() {
             bail!("projects must list at least one Traceway project");
+        }
+        for hook in &self.hooks {
+            if hook
+                .run
+                .first()
+                .is_none_or(|program| program.trim().is_empty())
+            {
+                bail!("hooks[].run must name a command");
+            }
+            if hook.on.is_empty() {
+                bail!("hooks[].on must list at least one event");
+            }
         }
         for project in &self.projects {
             if project.traceway_project.trim().is_empty() {

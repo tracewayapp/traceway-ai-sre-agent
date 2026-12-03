@@ -72,6 +72,17 @@ pub async fn resolve_projects(cfg: &Config, tw: &Traceway) -> Result<Vec<Resolve
     Ok(resolved)
 }
 
+/// The projects of the config, as the shim knows them.
+pub fn shim_projects(projects: &[ResolvedProject]) -> Vec<crate::shim::ShimProject> {
+    projects
+        .iter()
+        .map(|p| crate::shim::ShimProject {
+            id: p.id.clone(),
+            name: p.name.clone(),
+        })
+        .collect()
+}
+
 pub fn build_sources(
     cfg: &Config,
     tw: &Arc<Traceway>,
@@ -548,6 +559,7 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
         traceway_skill,
         agent_version,
         traceway_bin,
+        projects: shim_projects(&projects),
     });
 
     if !opts.dry_run {
