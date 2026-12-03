@@ -327,7 +327,7 @@ mod tests {
         let p = permissions(PermissionMode::Restricted, &request);
         assert_eq!(p["*"], "deny");
         assert_eq!(p["bash"]["*"], "deny");
-        for allowed in ["traceway", "traceway *", "rg *", "go test *"] {
+        for allowed in ["traceway", "traceway *", "rg *", "cat *", "go test *"] {
             assert_eq!(p["bash"][allowed], "allow", "{allowed}");
         }
         assert!(p["bash"].get("traceway-write *").is_none());

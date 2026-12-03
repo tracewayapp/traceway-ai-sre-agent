@@ -38,6 +38,9 @@ pub const READ_COMMANDS: &[&str] = &[
     "rg",
     "grep",
     "ls",
+    // Reads a file, as head and tail already can; models reach for it to
+    // look at evidence they saved.
+    "cat",
     "head",
     "tail",
     "wc",
@@ -412,6 +415,7 @@ mod tests {
             "Bash(traceway *)",
             "Bash(git diff)",
             "Bash(git diff *)",
+            "Bash(cat *)",
             "Bash(cargo test)",
             "Bash(cargo test *)",
             "Bash(npm run build *)",
