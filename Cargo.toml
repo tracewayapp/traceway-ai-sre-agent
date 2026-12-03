@@ -1,23 +1,24 @@
 [package]
 name = "traceway-sre-agent"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "Watches a Traceway server for notifications and opens fix PRs with Claude Code or Codex"
 
 [features]
-assignment-runner = ["dep:flate2", "dep:sha1", "dep:tar", "dep:tempfile"]
+# flate2 and tar are regular dependencies (auto update uses them too).
+assignment-runner = ["dep:sha1", "dep:tempfile"]
 
 [dependencies]
-flate2 = { version = "1", optional = true }
-tar = { version = "0.4", optional = true }
 sha1 = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+# Auto update: unpack a release archive and check its sha256.
+flate2 = "1"
 libc = "0.2"
 # Telemetry export to Traceway: OTLP over HTTP/protobuf only (no gRPC).
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs", "internal-logs"] }
@@ -25,11 +26,13 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "logs", "http-proto", "reqwest-blocking-client", "gzip-http", "internal-logs"] }
 opentelemetry-appender-tracing = "0.33"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

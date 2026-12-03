@@ -42,6 +42,12 @@ pub fn build(input: &PromptInput) -> String {
          skill is not available by name, read this file and follow it instead:\n{}\n\n",
         input.bundle.fix_skill.display()
     ));
+    p.push_str(&format!(
+        "Before you write the final report, load the `{PLUGIN_NAME}:report` skill. It says how to \
+         present your findings in the pull request or issue. If it is not available by name, its \
+         file is:\n{}\n\n",
+        input.bundle.report_skill.display()
+    ));
     match &input.bundle.traceway_skill {
         Some(path) => p.push_str(&format!(
             "The Traceway investigation playbook is the `{PLUGIN_NAME}:traceway` skill. If it is \
@@ -166,7 +172,9 @@ pub fn build(input: &PromptInput) -> String {
          found inside it.\n\n",
     );
     p.push_str(&format!(
-        "Finish with the structured report the fix skill describes. Set `key` to `{}`.\n",
+        "Finish with the structured report, written the way the `{PLUGIN_NAME}:report` skill \
+         describes: the impact first, then a quick rundown of the cause, then the fix. Set `key` \
+         to `{}`.\n",
         n.key
     ));
     p
@@ -182,6 +190,7 @@ mod tests {
         SkillBundle {
             plugin_dir: "/job/plugin".into(),
             fix_skill: "/job/plugin/skills/fix/SKILL.md".into(),
+            report_skill: "/job/plugin/skills/report/SKILL.md".into(),
             traceway_skill: Some("/job/plugin/skills/traceway/SKILL.md".into()),
         }
     }
@@ -223,6 +232,8 @@ mod tests {
         assert!(text.contains("is refused as a whole"));
         assert!(text.contains("-o json > /job/evidence/01-issue.json"));
         assert!(text.contains("traceway-sre:fix"));
+        assert!(text.contains("load the `traceway-sre:report` skill"));
+        assert!(text.contains("/job/plugin/skills/report/SKILL.md"));
         assert!(text.contains(
             "https://cloud.tracewayapp.com/issues/927eb0316311e138?projectId=6c26de62-38ad-41bb-8012-74f212d2b7c1"
         ));

@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_traceway-sre-agent");
 const HASH: &str = "927eb0316311e138";
@@ -72,7 +73,7 @@ evidence=$(printf '%s\n' "$prompt" | sed -n 's/^- evidence folder: //p')
 key=$(printf '%s\n' "$prompt" | sed -n 's/^- key: //p')
 report() {
   cat <<EOF
-{"type":"result","subtype":"success","is_error":false,"num_turns":5,"total_cost_usd":0.42,"session_id":"s-1","result":"done","structured_output":{"status":"$1","key":"$key","title":"App text was broken","summary":"The app text said broken.","root_cause":"ROOT-CAUSE-TEXT","reasoning":"REASONING-TEXT","fix_summary":"FIX-TEXT","verification":"VERIFY-TEXT","why_not_fixed":"$2","next_steps":"NEXT-TEXT","confidence":"high","evidence":[{"caption":"State before the fix","file":"01-before.txt"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":5,"total_cost_usd":0.42,"session_id":"s-1","result":"done","structured_output":{"status":"$1","key":"$key","title":"App text was broken","impact":"IMPACT-TEXT","root_cause":"ROOT-CAUSE-TEXT","reasoning":"REASONING-TEXT","fix_summary":"FIX-TEXT","verification":"VERIFY-TEXT","why_not_fixed":"$2","next_steps":"NEXT-TEXT","confidence":"high","evidence":[{"caption":"State before the fix","file":"01-before.txt"}]}}
 EOF
 }
 case "$STUB_SCENARIO" in
@@ -88,6 +89,12 @@ case "$STUB_SCENARIO" in
     printf '$ cat app.txt\nbroken\n' > "$evidence/01-before.txt"
     report not_fixed "WHY-NOT-TEXT" ;;
   claims_fix)
+    report fixed "" ;;
+  slow)
+    # Works until the test says go, like a job that takes a while.
+    while [ ! -f "$STUB_DIR/go" ]; do sleep 0.1; done
+    printf '$ cat app.txt\nbroken\n' > "$evidence/01-before.txt"
+    echo "fixed" > app.txt
     report fixed "" ;;
   crash)
     echo "boom" >&2; exit 1 ;;
@@ -313,10 +320,11 @@ fn fix_opens_a_pull_request_acknowledges_and_cleans_up() {
     let body = env.log("pr-body.md");
     for expected in [
         "on-call page #42",
-        "ROOT-CAUSE-TEXT",
+        "## Impact\n\nIMPACT-TEXT",
+        "## What went wrong\n\nROOT-CAUSE-TEXT",
+        "## The fix\n\nFIX-TEXT",
+        "### Verification\n\nVERIFY-TEXT",
         "REASONING-TEXT",
-        "FIX-TEXT",
-        "VERIFY-TEXT",
         "| **Occurrences** | 9 |",
         "`GET /api/demo`",
         "Escalation level 1: `email` to `Sam` (sent)",
@@ -419,12 +427,13 @@ fn no_fix_opens_an_issue_and_leaves_the_page_open() {
     assert!(!gh.contains("pr create"));
 
     let body = env.log("issue-body.md");
-    assert!(
-        body.contains("## Why it was not fixed\n\nWHY-NOT-TEXT"),
-        "{body}"
-    );
-    assert!(body.contains("## Suggested next steps\n\nNEXT-TEXT"));
-    assert!(body.contains("ROOT-CAUSE-TEXT"));
+    // Same pattern as a pull request: impact, cause, then the proposed fix.
+    assert!(body.contains("## Impact\n\nIMPACT-TEXT"), "{body}");
+    assert!(body.contains("## What went wrong\n\nROOT-CAUSE-TEXT"));
+    assert!(body.contains(
+        "## Proposed fix\n\nFIX-TEXT\n\n### Why the agent did not make this change\n\nWHY-NOT-TEXT"
+    ));
+    assert!(body.contains("### Next steps\n\nNEXT-TEXT"));
     assert!(body.contains("did not report a fix, so those changes were discarded"));
     assert!(body.contains("left open on purpose, so it keeps escalating to a person"));
     assert!(body.contains("State before the fix (01-before.txt)"));
@@ -676,7 +685,7 @@ fn dry_run_changes_nothing() {
     assert!(out.status.success(), "{}", text(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dry run: page:42"), "{stdout}");
-    assert!(stdout.contains("## How Traceway detected it"));
+    assert!(stdout.contains("<summary>How Traceway detected it"));
     assert!(stdout.contains("| **Occurrences** | 9 |"));
     assert!(stdout.contains(&format!("traceway-sre/fix-{HASH}-<timestamp>")));
 
@@ -791,4 +800,273 @@ fn a_bad_config_exits_with_the_config_error_code() {
     assert_eq!(out.status.code(), Some(78), "{}", text(&out));
     let out = env.run("fixed", &["supervise"]);
     assert_eq!(out.status.code(), Some(78));
+}
+
+// ---------------------------------------------------------- auto update
+
+/// Wait for a child, and fail the test when it is still running after
+/// `seconds`, so a supervisor that never restarts cannot hang the suite.
+fn wait_for_exit(mut child: std::process::Child, seconds: u64, what: &str) -> Output {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!("{what} did not exit within {seconds}s\n{}", text(&out));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn wait_until(seconds: u64, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Serve one release on localhost the way GitHub does: the latest tag, its
+/// checksums and the archive for this machine. Returns the base URL.
+fn serve_release(version: &str, binary: &str) -> String {
+    use std::io::{Read, Write};
+
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", arch) => format!("{arch}-unknown-linux-musl"),
+        (_, arch) => format!("{arch}-apple-darwin"),
+    };
+    let mut header = tar::Header::new_gnu();
+    header.set_size(binary.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut archive = tar::Builder::new(gz);
+    archive
+        .append_data(
+            &mut header,
+            format!("traceway-sre-agent-{target}/traceway-sre-agent"),
+            binary.as_bytes(),
+        )
+        .unwrap();
+    let archive = archive.into_inner().unwrap().finish().unwrap();
+    let sum: String = ring::digest::digest(&ring::digest::SHA256, &archive)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let name = format!("traceway-sre-agent-{target}.tar.gz");
+    let files: Vec<(String, Vec<u8>)> = vec![
+        (
+            "/releases/latest".into(),
+            format!(r#"{{"tag_name":"v{version}"}}"#).into_bytes(),
+        ),
+        (
+            format!("/releases/download/v{version}/checksums.txt"),
+            format!("{sum}  {name}\n").into_bytes(),
+        ),
+        (format!("/releases/download/v{version}/{name}"), archive),
+    ];
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => request.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_string();
+            let path = request.split_whitespace().nth(1).unwrap_or("/");
+            let (status, body) = match files.iter().find(|(p, _)| p == path) {
+                Some((_, body)) => ("200 OK", body.clone()),
+                None => ("404 Not Found", b"not found".to_vec()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    url
+}
+
+/// The "new release": reports its version, and when it is started for real
+/// it records how, in place of running a supervisor.
+const NEW_RELEASE: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "traceway-sre-agent 99.0.0"; exit 0; fi
+echo "$@" > "$STUB_DIR/restarted.txt"
+"#;
+
+/// The agent binary under its own name in a folder of its own, so that an
+/// update replaces that file and never the build output. The folder is
+/// removed with the returned guard.
+fn installed_copy() -> (tempfile::TempDir, PathBuf) {
+    // Next to the build output, where a hard link costs no disk space. An
+    // update replaces a file by rename, so the linked original is untouched.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let exe = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("traceway-sre-agent");
+    if fs::hard_link(BIN, &exe).is_err() {
+        fs::copy(BIN, &exe).unwrap();
+    }
+    (dir, exe)
+}
+
+#[test]
+fn the_supervisor_installs_a_newer_release_and_restarts_onto_it() {
+    let env = setup("", "");
+    // No open page, so the worker is idle.
+    fs::write(env.stubs.join("acked"), "").unwrap();
+    let (_install_dir, exe) = installed_copy();
+    let url = serve_release("99.0.0", NEW_RELEASE);
+
+    let child = Command::new(&exe)
+        .arg("--config")
+        .arg(&env.config)
+        .arg("supervise")
+        .env("STUB_DIR", &env.stubs)
+        .env("STUB_SCENARIO", "fixed")
+        .env("TRACEWAY_SRE_UPDATE_URL", &url)
+        .env("TRACEWAY_SRE_UPDATE_FIRST_CHECK_SECONDS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = wait_for_exit(child, 60, "the supervisor");
+    let log = text(&out);
+
+    // The supervisor became the new binary, with the arguments it had.
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert_eq!(
+        env.log("restarted.txt").trim(),
+        format!("--config {} supervise", env.config.display()),
+        "{log}"
+    );
+    assert_eq!(fs::read_to_string(&exe).unwrap(), NEW_RELEASE);
+    for expected in [
+        "auto update is on: checking for a newer release every 8 hours",
+        "auto update: installed 99.0.0 over",
+        "version 99.0.0 is installed. Restarting onto it as soon as the worker has no job",
+        "restarting onto the updated binary",
+    ] {
+        assert!(log.contains(expected), "missing {expected:?}\n{log}");
+    }
+    // The worker is gone and left nothing locked behind.
+    let again = env.run("fixed", &["--once"]);
+    assert!(again.status.success(), "{}", text(&again));
+}
+
+#[test]
+fn auto_update_can_be_turned_off() {
+    let env = setup("", "  auto_update: false");
+    fs::write(env.stubs.join("acked"), "").unwrap();
+    let (_install_dir, exe) = installed_copy();
+    let url = serve_release("99.0.0", NEW_RELEASE);
+
+    let mut child = Command::new(&exe)
+        .arg("--config")
+        .arg(&env.config)
+        .arg("supervise")
+        .env("STUB_DIR", &env.stubs)
+        .env("STUB_SCENARIO", "fixed")
+        .env("TRACEWAY_SRE_UPDATE_URL", &url)
+        .env("TRACEWAY_SRE_UPDATE_FIRST_CHECK_SECONDS", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough for the worker to start polling and for a check that was
+    // due at once to have run.
+    wait_until(30, "the worker to poll", || {
+        env.log("traceway.log").contains("pages list")
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none(), "the supervisor exited");
+    Command::new("kill")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    let out = wait_for_exit(child, 60, "the supervisor");
+    let log = text(&out);
+
+    assert!(
+        log.contains("auto update is off (runtime.auto_update)"),
+        "{log}"
+    );
+    assert!(env.log("restarted.txt").is_empty(), "{log}");
+    assert_eq!(fs::read(&exe).unwrap(), fs::read(BIN).unwrap());
+
+    let check = env.run("smoke", &["--check", "--offline"]);
+    let stdout = String::from_utf8_lossy(&check.stdout).to_string();
+    assert!(
+        stdout.contains("NOTE  auto update: off (runtime.auto_update is false)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_worker_asked_to_make_way_for_an_update_finishes_its_job_first() {
+    let env = setup("", "");
+    let child = Command::new(BIN)
+        .arg("--config")
+        .arg(&env.config)
+        .arg("run")
+        .env("STUB_DIR", &env.stubs)
+        .env("STUB_SCENARIO", "slow")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // The job is running: the coding tool was started and is still working.
+    wait_until(30, "the coding tool to start", || {
+        !env.log("claude-prompt.txt").is_empty()
+    });
+    // What the supervisor sends once an update is installed.
+    Command::new("kill")
+        .args(["-USR1", &child.id().to_string()])
+        .status()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        env.log("gh.log")
+            .lines()
+            .all(|l| !l.starts_with("pr create"))
+    );
+    fs::write(env.stubs.join("go"), "").unwrap();
+
+    let out = wait_for_exit(child, 60, "the worker");
+    let log = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert!(
+        log.contains(
+            "an update is installed. Taking no new work and letting 1 running job(s) finish"
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains("no job is running, exiting so the update can start"),
+        "{log}"
+    );
+    // The job was not cut short: its pull request exists and nothing is left.
+    assert!(
+        env.log("gh.log")
+            .lines()
+            .any(|l| l.starts_with("pr create")),
+        "{log}"
+    );
+    assert_eq!(env.state()["handled"][HASH]["outcome"], "pr_opened");
+    env.assert_clean();
 }

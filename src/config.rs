@@ -266,6 +266,9 @@ pub struct RuntimeConfig {
     pub retry_cooldown_minutes: u64,
     #[serde(default)]
     pub keep_failed_worktrees: bool,
+    /// Let the supervisor install newer releases from GitHub. See `update`.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -278,6 +281,7 @@ impl Default for RuntimeConfig {
             max_attempts_per_issue: default_attempts(),
             retry_cooldown_minutes: default_cooldown(),
             keep_failed_worktrees: false,
+            auto_update: true,
         }
     }
 }
@@ -581,6 +585,20 @@ runtime:
             PathBuf::from("/base/relative/web")
         );
         assert_eq!(cfg.runtime.max_concurrent_jobs, 2);
+        // Auto update is on unless it is turned off.
+        assert!(cfg.runtime.auto_update);
+        let off = text.replace(
+            "max_concurrent_jobs: 2",
+            "max_concurrent_jobs: 2\n  auto_update: false",
+        );
+        let cfg = Config::parse(&off, Path::new("/base")).unwrap();
+        assert!(!cfg.runtime.auto_update);
+        assert!(
+            Config::parse(MINIMAL, Path::new("/tmp"))
+                .unwrap()
+                .runtime
+                .auto_update
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
-//! Skills handed to the coding tool for one job. The fix workflow skill is
-//! compiled into the binary. The Traceway investigation skill is copied
-//! from wherever it is installed on this machine.
+//! Skills handed to the coding tool for one job. The fix workflow skill and
+//! the report writing skill are compiled into the binary. The Traceway
+//! investigation skill is copied from wherever it is installed on this
+//! machine.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,8 @@ use crate::config::home_dir;
 
 pub const PLUGIN_MANIFEST: &str = include_str!("../../plugin/.claude-plugin/plugin.json");
 pub const FIX_SKILL: &str = include_str!("../../plugin/skills/fix/SKILL.md");
+/// How to write the report that becomes the pull request or the issue.
+pub const REPORT_SKILL: &str = include_str!("../../plugin/skills/report/SKILL.md");
 
 /// Name of the plugin, which namespaces its skills in Claude Code.
 pub const PLUGIN_NAME: &str = "traceway-sre";
@@ -18,6 +21,7 @@ pub const PLUGIN_NAME: &str = "traceway-sre";
 pub struct SkillBundle {
     pub plugin_dir: PathBuf,
     pub fix_skill: PathBuf,
+    pub report_skill: PathBuf,
     pub traceway_skill: Option<PathBuf>,
 }
 
@@ -49,11 +53,15 @@ pub fn install(job_dir: &Path, traceway_skill: Option<&Path>) -> Result<SkillBun
     let plugin_dir = job_dir.join("plugin");
     let manifest_dir = plugin_dir.join(".claude-plugin");
     let fix_dir = plugin_dir.join("skills").join("fix");
+    let report_dir = plugin_dir.join("skills").join("report");
     std::fs::create_dir_all(&manifest_dir)?;
     std::fs::create_dir_all(&fix_dir)?;
+    std::fs::create_dir_all(&report_dir)?;
     std::fs::write(manifest_dir.join("plugin.json"), PLUGIN_MANIFEST)?;
     let fix_skill = fix_dir.join("SKILL.md");
     std::fs::write(&fix_skill, FIX_SKILL)?;
+    let report_skill = report_dir.join("SKILL.md");
+    std::fs::write(&report_skill, REPORT_SKILL)?;
 
     let traceway = match traceway_skill {
         Some(source) => {
@@ -69,6 +77,7 @@ pub fn install(job_dir: &Path, traceway_skill: Option<&Path>) -> Result<SkillBun
     Ok(SkillBundle {
         plugin_dir,
         fix_skill,
+        report_skill,
         traceway_skill: traceway,
     })
 }
@@ -96,23 +105,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_skill_has_frontmatter_and_contract() {
+    fn embedded_skills_have_frontmatter_and_contract() {
         assert!(FIX_SKILL.starts_with("---\nname: fix\n"));
-        for field in [
-            "`status`",
-            "`key`",
-            "`title`",
-            "`summary`",
-            "`root_cause`",
-            "`reasoning`",
-            "`fix_summary`",
-            "`verification`",
-            "`why_not_fixed`",
-            "`next_steps`",
-            "`confidence`",
-            "`evidence`",
-        ] {
-            assert!(FIX_SKILL.contains(field), "skill does not document {field}");
+        assert!(REPORT_SKILL.starts_with("---\nname: report\n"));
+        // The fix skill hands the writing over to the report skill.
+        assert!(FIX_SKILL.contains(&format!("`{PLUGIN_NAME}:report`")));
+        // Both name every field of the report, so neither can drift from
+        // the schema in `agent::report_schema`.
+        let schema = crate::agent::report_schema();
+        for name in schema["required"].as_array().unwrap() {
+            let field = format!("`{}`", name.as_str().unwrap());
+            assert!(
+                FIX_SKILL.contains(&field),
+                "fix skill does not name {field}"
+            );
+            assert!(
+                REPORT_SKILL.contains(&field),
+                "report skill does not document {field}"
+            );
         }
         let manifest: serde_json::Value = serde_json::from_str(PLUGIN_MANIFEST).unwrap();
         assert_eq!(manifest["name"], PLUGIN_NAME);
@@ -137,6 +147,8 @@ mod tests {
                 .is_file()
         );
         assert!(bundle.fix_skill.is_file());
+        assert!(bundle.report_skill.is_file());
+        assert!(job.join("plugin/skills/report/SKILL.md").is_file());
         assert!(bundle.traceway_skill.unwrap().is_file());
         assert!(
             job.join("plugin/skills/traceway/refs/performance.md")

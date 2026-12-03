@@ -54,14 +54,15 @@ The agent repeats one loop:
    it knows the root cause.
 3. **Fix.** It changes the code in a fresh git worktree, so your own checkout is never touched, and
    runs your tests to prove the fix.
-4. **Commit.** The agent commits, pushes a branch and opens a pull request with the root cause
-   analysis, the evidence and the fix.
+4. **Commit.** The agent commits, pushes a branch and opens a pull request. It reads top down:
+   the impact (what broke, who it hit and how), a quick rundown of the cause, then the fix. The
+   reasoning, what Traceway recorded and the evidence are folded below.
 5. **Acknowledge.** If the alert opened an on-call page, it acknowledges the page. Then it removes
    the worktree and goes back to polling.
 
 Not every problem can be fixed in code. When the cause is somewhere else, such as infrastructure or
-a dependency, the agent opens an issue that explains why, and leaves any page open so it reaches a
-person.
+a dependency, the agent opens an issue in the same order, with the fix it proposes in place of a
+change, and leaves any page open so it reaches a person.
 
 ## What the agent reacts to
 
@@ -228,8 +229,24 @@ traceway-sre-agent service uninstall   # stop and remove it
 Its log is at `~/.local/state/traceway-sre-agent/logs/service.log`.
 
 After you edit or move the config file, let active jobs finish, then run
-`traceway-sre-agent service install` again to load it. To update the agent itself, rerun the
-[install command](#install), then rerun `traceway-sre-agent service install`.
+`traceway-sre-agent service install` again to load it.
+
+### Updates
+
+The service keeps itself up to date. Three times a day it asks GitHub for the latest release. A
+newer one is downloaded, checked against the sha256 published with it, and installed over the
+running binary. The service then restarts onto it as soon as no job is running, so an update never
+interrupts a fix. The service log says when it happened.
+
+To turn it off:
+
+```yaml
+runtime:
+  auto_update: false
+```
+
+To update by hand, rerun the [install command](#install), then rerun
+`traceway-sre-agent service install`. A worker started by hand with `run` never updates itself.
 
 `traceway-sre-agent help` lists every command.
 

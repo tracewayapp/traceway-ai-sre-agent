@@ -24,6 +24,10 @@ pub struct FileEdit {
 pub struct Proposal {
     #[serde(flatten)]
     pub report: AgentReport,
+    /// The Markdown body the broker publishes (pull request, issue, Slack).
+    /// `AgentReport` has no single body field, so the wire field lives here.
+    #[serde(default)]
+    pub summary: String,
     #[serde(default)]
     pub edits: Vec<FileEdit>,
 }
@@ -185,7 +189,7 @@ pub fn run(broker: &dyn JobBroker) -> Result<()> {
             let text = serde_json::to_string(&context)?;
             let mut p: Proposal = serde_json::from_value(broker.consult("diagnose", &text)?)?;
             ensure!(
-                !p.report.title.trim().is_empty() && !p.report.summary.trim().is_empty(),
+                !p.report.title.trim().is_empty() && !p.summary.trim().is_empty(),
                 "invalid report"
             );
             if spec.profile == "issue-only" || !p.report.is_fixed() {
@@ -307,7 +311,20 @@ fn has_passing_test(profile: &str, output: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::has_passing_test;
+    use super::{Proposal, has_passing_test};
+
+    #[test]
+    fn a_proposal_keeps_the_brokers_summary() {
+        let p: Proposal = serde_json::from_str(
+            r#"{"status":"fixed","title":"Nil fee","summary":"**What happened**","edits":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.summary, "**What happened**");
+        assert!(p.report.is_fixed());
+        let back = serde_json::to_value(&p).unwrap();
+        assert_eq!(back["summary"], "**What happened**");
+        assert_eq!(back["title"], "Nil fee");
+    }
 
     #[test]
     fn empty_successful_suites_cannot_verify_a_fix() {

@@ -15,3 +15,4 @@ pub mod state;
 pub mod supervisor;
 pub mod telemetry;
 pub mod traceway;
+pub mod update;

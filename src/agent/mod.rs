@@ -63,15 +63,16 @@ pub struct EvidenceRef {
     pub file: String,
 }
 
-/// What the coding tool hands back. See `plugin/skills/fix/SKILL.md` for
-/// what each field should hold.
+/// What the coding tool hands back. See `plugin/skills/report/SKILL.md` for
+/// what each field should hold, and `report::render` for where it lands.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentReport {
     pub status: String,
     pub key: String,
     pub title: String,
-    pub summary: String,
+    /// What the error is, who it hit and how. The first thing a reader sees.
+    pub impact: String,
     pub root_cause: String,
     pub reasoning: String,
     pub fix_summary: String,
@@ -92,7 +93,7 @@ impl AgentReport {
     pub fn redact(&mut self) {
         for field in [
             &mut self.title,
-            &mut self.summary,
+            &mut self.impact,
             &mut self.root_cause,
             &mut self.reasoning,
             &mut self.fix_summary,
@@ -117,8 +118,9 @@ impl AgentReport {
             status: "not_fixed".into(),
             key: key.into(),
             title: title.into(),
-            summary: "The coding agent did not finish its investigation, so no analysis is \
-                      available. The detection details below come straight from Traceway."
+            impact: "Not assessed. The coding agent did not finish its investigation, so no \
+                     analysis is available. What Traceway recorded about the alert is under \
+                     \"How Traceway detected it\" below."
                 .into(),
             why_not_fixed: format!("The coding agent run failed:\n\n{reason}"),
             next_steps: "Investigate manually, starting from the Traceway links below. If the \
@@ -238,20 +240,35 @@ pub fn report_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": [
-            "status", "key", "title", "summary", "root_cause", "reasoning", "fix_summary",
-            "verification", "why_not_fixed", "next_steps", "confidence", "evidence"
+            "status", "key", "title", "impact", "root_cause", "fix_summary", "verification",
+            "why_not_fixed", "next_steps", "reasoning", "confidence", "evidence"
         ],
         "properties": {
             "status": {"type": "string", "enum": ["fixed", "not_fixed"]},
             "key": text("The job key, copied exactly"),
-            "title": text("One line under 80 characters naming the problem"),
-            "summary": text("Two to four sentences: what broke, impact, what was done"),
-            "root_cause": text("Full root cause analysis in Markdown"),
-            "reasoning": text("How the conclusion was reached, what was ruled out"),
-            "fix_summary": text("What changed and why it fixes the cause. Empty when not fixed"),
-            "verification": text("What was run and the result. Exact about what was not verified"),
-            "why_not_fixed": text("Why no code change was made. Empty when fixed"),
-            "next_steps": text("What a human should do next"),
+            "title": text("One line under 80 characters naming the problem a user would recognise"),
+            "impact": text(
+                "Shown first. Two to four plain sentences: what the error is, who it hit and \
+                 how, with numbers, since when. No cause, no fix, no file paths"
+            ),
+            "root_cause": text(
+                "Shown second. A quick rundown of the cause in 60 to 150 words: the trigger, the \
+                 faulty code as path:line, and why it started. Detail goes in reasoning"
+            ),
+            "fix_summary": text(
+                "Shown third. When fixed: what changed and why it removes the cause. When not \
+                 fixed: the fix you propose, where it has to be made and by whom"
+            ),
+            "verification": text(
+                "The verdict in one sentence, then what was run and the result. Exact about \
+                 what was not verified"
+            ),
+            "why_not_fixed": text("Why no code change was made, in one to three sentences. Empty when fixed"),
+            "next_steps": text("Follow-ups for a human: checks after merging, or steps beyond the proposed fix"),
+            "reasoning": text(
+                "The long form, shown collapsed: what was checked, what was ruled out, what is \
+                 still uncertain"
+            ),
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
             "evidence": {
                 "type": "array",

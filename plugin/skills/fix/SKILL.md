@@ -139,22 +139,18 @@ proves.
 
 ## The report
 
-Your final answer must be the structured report. Every field is required. Use an empty string when a
-field does not apply. Text fields are GitHub-flavored Markdown and are pasted under their own
-heading, so do not repeat the heading inside the field. Write complete sentences. Refer to code as
-`path/to/file.ext:line`.
+Your final answer must be the structured report. Before you write it, load the `report` skill that
+ships next to this one (`traceway-sre:report`, or the file the job names) and follow it. It defines
+every field, shows where each one lands in the pull request or issue, and says how short each has to
+be.
 
-| Field | What to write |
-|---|---|
-| `status` | `fixed` or `not_fixed`. |
-| `key` | The job key, copied exactly. |
-| `title` | One line, under 80 characters, naming the problem. No trailing period. Example: `Nil pointer in invoice export when customer has no billing address`. |
-| `summary` | Two to four sentences: what broke, who or what was affected, and what you did about it. |
-| `root_cause` | The full root cause analysis. What the failing code does, which input or state triggers the failure, why that state occurs, and since when. Quote the key stack frame and the key lines of code. |
-| `reasoning` | How you got there: what you checked, what you ruled out and why, and what evidence convinced you. Mention anything still uncertain. |
-| `fix_summary` | For `fixed`: what you changed, file by file, and why this fixes the cause and not just the symptom. Note risks and anything the reviewer should check. Empty for `not_fixed`. |
-| `verification` | What you ran and what happened. Be exact about what was and was not verified. If nothing could be run, say so. |
-| `why_not_fixed` | For `not_fixed`: the specific reason no code change was made. Empty for `fixed`. |
-| `next_steps` | What a human should do next. For `fixed`: post-merge checks, such as watching the issue in Traceway after deploy. For `not_fixed`: the concrete actions that would resolve it. |
-| `confidence` | `high`, `medium` or `low`, for your root cause. |
-| `evidence` | Array of `{ "caption": "...", "file": "<file name in the evidence folder>" }`. |
+The pull request and the issue follow the same pattern, and the reader sees these three first:
+
+1. `impact`: what the error is, who it hit and how.
+2. `root_cause`: a quick rundown of the actual cause.
+3. `fix_summary`: the fix you made, or for `not_fixed` the fix you propose.
+
+The other fields are `status`, `key`, `title`, `verification`, `why_not_fixed`, `next_steps`,
+`reasoning`, `confidence` and `evidence`. Every field is required. Use an empty string when a field
+does not apply. The long form of your investigation goes in `reasoning`, which is shown collapsed,
+so the three sections above can stay short.
