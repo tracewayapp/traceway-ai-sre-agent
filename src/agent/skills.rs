@@ -23,6 +23,8 @@ pub struct SkillBundle {
     pub fix_skill: PathBuf,
     pub report_skill: PathBuf,
     pub traceway_skill: Option<PathBuf>,
+    /// More skills a task was given: name and SKILL.md.
+    pub extra: Vec<(String, PathBuf)>,
 }
 
 /// Places the Traceway read skill is commonly installed.
@@ -49,7 +51,11 @@ pub fn find_traceway_skill(configured: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Build the plugin folder for a job under `job_dir/plugin`.
-pub fn install(job_dir: &Path, traceway_skill: Option<&Path>) -> Result<SkillBundle> {
+pub fn install(
+    job_dir: &Path,
+    traceway_skill: Option<&Path>,
+    extra: &[PathBuf],
+) -> Result<SkillBundle> {
     let plugin_dir = job_dir.join("plugin");
     let manifest_dir = plugin_dir.join(".claude-plugin");
     let fix_dir = plugin_dir.join("skills").join("fix");
@@ -74,11 +80,27 @@ pub fn install(job_dir: &Path, traceway_skill: Option<&Path>) -> Result<SkillBun
         None => None,
     };
 
+    let mut more = Vec::new();
+    for source in extra {
+        if !source.join("SKILL.md").is_file() {
+            anyhow::bail!("{} holds no SKILL.md", source.display());
+        }
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "skill".to_string());
+        let target = plugin_dir.join("skills").join(&name);
+        copy_dir(source, &target)
+            .with_context(|| format!("cannot copy the skill from {}", source.display()))?;
+        more.push((name, target.join("SKILL.md")));
+    }
+
     Ok(SkillBundle {
         plugin_dir,
         fix_skill,
         report_skill,
         traceway_skill: traceway,
+        extra: more,
     })
 }
 
@@ -138,7 +160,7 @@ mod tests {
 
         let found = find_traceway_skill(Some(source.to_str().unwrap())).unwrap();
         let job = dir.path().join("job");
-        let bundle = install(&job, Some(&found)).unwrap();
+        let bundle = install(&job, Some(&found), &[]).unwrap();
 
         assert!(
             bundle
@@ -160,7 +182,7 @@ mod tests {
     fn configured_path_without_skill_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         assert!(find_traceway_skill(Some(dir.path().to_str().unwrap())).is_none());
-        let bundle = install(&dir.path().join("job"), None).unwrap();
+        let bundle = install(&dir.path().join("job"), None, &[]).unwrap();
         assert!(bundle.traceway_skill.is_none());
     }
 }

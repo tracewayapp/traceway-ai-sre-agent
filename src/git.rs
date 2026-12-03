@@ -128,6 +128,15 @@ pub async fn changed_files(worktree: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Everything that differs from the last commit as one patch `git apply`
+/// accepts: edits, deletions and new files, binary ones included. The index
+/// is left staged, which is fine for a worktree about to be removed.
+pub async fn patch_of_changes(worktree: &Path) -> Result<String> {
+    run(worktree, &["add", "-A"]).await?;
+    let out = run(worktree, &["diff", "--cached", "--binary", "HEAD"]).await?;
+    Ok(out.stdout)
+}
+
 pub async fn discard_changes(worktree: &Path) -> Result<()> {
     run(worktree, &["reset", "--hard", "--quiet"]).await?;
     run(worktree, &["clean", "-fd", "--quiet"]).await?;

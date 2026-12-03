@@ -33,6 +33,7 @@ pub struct Cmd {
     timeout: Option<Duration>,
     own_group: bool,
     on_stdout_line: Option<LineSink>,
+    stop: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 /// Called with every stdout line as it arrives. Returning false leaves the
@@ -66,6 +67,7 @@ impl Cmd {
             timeout: Some(Duration::from_secs(120)),
             own_group: false,
             on_stdout_line: None,
+            stop: None,
         }
     }
 
@@ -116,6 +118,14 @@ impl Cmd {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// End the child, the way a timeout does, as soon as `stop` is notified.
+    /// The output then looks like that of a child that was killed, and the
+    /// caller knows why it asked.
+    pub fn stop_on(mut self, stop: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -202,30 +212,50 @@ impl Cmd {
         ));
         let err_task = tokio::spawn(read_pipe(se, stderr_buf.clone(), None));
 
-        let (status, timed_out) = match self.timeout {
-            Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
-                Ok(status) => (status?, false),
-                Err(_) => {
-                    if self.own_group {
-                        if let Some(pgid) = pgid {
-                            // SAFETY: plain syscall on our own child group.
-                            unsafe {
-                                libc::killpg(pgid, libc::SIGTERM);
-                            }
+        let limit = self.timeout;
+        let time_up = async move {
+            match limit {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        };
+        let stop = self.stop.clone();
+        let stop_asked = async move {
+            match stop {
+                Some(stop) => stop.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut timed_out = false;
+        let exited = tokio::select! {
+            status = child.wait() => Some(status?),
+            _ = time_up => {
+                timed_out = true;
+                None
+            }
+            _ = stop_asked => None,
+        };
+        let status = match exited {
+            Some(status) => status,
+            None => {
+                if self.own_group {
+                    if let Some(pgid) = pgid {
+                        // SAFETY: plain syscall on our own child group.
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGTERM);
                         }
-                        if tokio::time::timeout(Duration::from_secs(5), child.wait())
-                            .await
-                            .is_err()
-                        {
-                            let _ = child.start_kill();
-                        }
-                    } else {
+                    }
+                    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                        .await
+                        .is_err()
+                    {
                         let _ = child.start_kill();
                     }
-                    (child.wait().await?, true)
+                } else {
+                    let _ = child.start_kill();
                 }
-            },
-            None => (child.wait().await?, false),
+                child.wait().await?
+            }
         };
 
         // Leftover grandchildren would keep the pipes open forever.

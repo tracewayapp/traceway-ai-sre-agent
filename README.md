@@ -16,7 +16,7 @@ The Traceway AI SRE Agent answers production alerts with pull requests.
 
 It watches your [Traceway](https://tracewayapp.com) server. When a new error or an error regression
 is reported, whether as an on-call page or as an alert sent to email, Slack or any other channel, it
-starts Claude Code or Codex on your machine, finds the root cause, fixes the code, proves the fix
+starts Claude Code, Codex or OpenCode on your machine, finds the root cause, fixes the code, proves the fix
 with your tests, and opens a pull request that explains what happened. If the alert paged someone,
 it then acknowledges the page, so nobody is woken up for a problem that already has a fix waiting.
 
@@ -50,7 +50,7 @@ The agent repeats one loop:
 
 1. **Poll.** Every 30 seconds it asks Traceway for new on-call pages and for alert notifications
    sent to a channel. See [What the agent reacts to](#what-the-agent-reacts-to).
-2. **Investigate.** Claude Code or Codex reads the stack traces, logs and traces in Traceway until
+2. **Investigate.** The coding tool reads the stack traces, logs and traces in Traceway until
    it knows the root cause.
 3. **Fix.** It changes the code in a fresh git worktree, so your own checkout is never touched, and
    runs your tests to prove the fix.
@@ -107,7 +107,7 @@ in on the same machine:
 | `gh` | Opening pull requests and issues | `gh auth login` |
 | `traceway` | Reading from Traceway. 2.0.11 or newer for the `alert_history` source. | `curl -fsSL https://cli.tracewayapp.com/install.sh \| sh`<br>`traceway login --url https://cloud.tracewayapp.com --profile sre` |
 | `traceway-write` | Acknowledging pages | `curl -fsSL https://cli.tracewayapp.com/install.sh \| sh -s -- --write`<br>`traceway-write login --url https://cloud.tracewayapp.com --profile sre` |
-| `claude` or `codex` | Finding and fixing the problem | Whichever you prefer, already logged in. |
+| `claude`, `codex` or `opencode` | Finding and fixing the problem | Whichever you prefer, already logged in. OpenCode reaches its model through a provider it has a key for (`opencode auth login`, or the provider's key in the environment, such as `OPENROUTER_API_KEY`). |
 
 You do not have to get this right from memory. [Check](#check-that-nothing-is-missing) tells you
 exactly what is missing.
@@ -144,7 +144,7 @@ This is a complete config:
 
 ```yaml
 agent:
-  tool: claude-code          # or codex
+  tool: claude-code          # or codex, or opencode
   model: opus
   effort: high
 
@@ -171,6 +171,11 @@ The first entry in each project's `repos` list determines where the agent opens 
 The coding tool also starts in that repository's worktree. In this example, issues go to
 `my-backend`. A fix that changes only `my-frontend` opens a PR there. A fix that changes both
 repositories opens one PR in each.
+
+A job works for the Traceway project its alert came from: the coding tool's `traceway` command is
+pinned to it. When you list more than one project, the tool may also read the others
+(`traceway ... --project <id>`), so a crash in the mobile app can be followed into the backend that
+caused it. It cannot reach a project you did not list.
 
 Pull requests are drafts by default. Set `forge.draft_prs` to `false`, as above, to open every
 new PR ready for review across all configured projects.
@@ -247,6 +252,129 @@ runtime:
 
 To update by hand, rerun the [install command](#install), then rerun
 `traceway-sre-agent service install`. A worker started by hand with `run` never updates itself.
+
+## Give it a task of your own
+
+The agent normally starts from an alert. `task` starts it from a task you write, with everything a
+fix job gets: a fresh worktree of the project's repos, the `traceway` command pinned to the project,
+the Traceway skill, and the coding tool, model and permission mode from your config.
+
+```sh
+cat > task.md <<'EOF'
+GET /api/orders got slow over the last weeks. Find the cause and tell me how to fix it.
+EOF
+traceway-sre-agent task --project "My Backend" --prompt-file task.md --out ./task-result
+```
+
+A task publishes nothing: no commit, no push, no pull request, no issue and no acknowledgement. It
+writes what happened to the folder you name with `--out`:
+
+| File | Content |
+|---|---|
+| `answer.json` | The coding tool's final answer. |
+| `transcript.jsonl` | What the tool did, step by step. See below. |
+| `changes/<repo>.patch` | The uncommitted changes it left in a worktree, as one patch `git apply` accepts. Kept even when the run failed. |
+| `evidence/` | The files it saved in the job's evidence folder. |
+| `coding-tool.log` | The tool's raw output. |
+| `result.json` | How the run ended (`answered` or `failed`, with the reason), the tool, its version, the model and the effort. |
+
+The exit code is 0 when the tool answered and 1 when it did not.
+
+By default the answer is `{"answer": "<Markdown>"}`. To get it in a shape a program can check, pass
+a JSON Schema with `--answer-schema schema.json`. Codex only accepts a strict schema: every property
+listed in `required`, `additionalProperties: false`, and `null` in the type of a field that may be
+empty. OpenCode has no output schema: it gets the schema in its prompt, and the agent reads the JSON
+object out of its last message (the one that holds the most of the schema's required fields, so prose
+or a fence around it does not matter).
+
+| Option | |
+|---|---|
+| `--prompt-file -` | Read the task from standard input. |
+| `--answer-schema FILE` | The shape of the answer, as above. |
+| `--write` | Let the task change Traceway. The tool also gets `traceway-write`, pinned like `traceway`. Needs the `traceway-write` login and **Settings > Agent Access**. |
+| `--skill DIR` | One more skill folder (with a `SKILL.md`) for the tool, next to the Traceway skill. Repeatable. |
+| `--allow-cli COMMAND` | Let the tool run a `traceway` command a job normally refuses, such as `setup`. It then runs as typed, without the pinned profile and project. Repeatable. |
+| `--dry-run` | Print the prompt the tool would get, and stop. |
+
+Like `trigger`, a task cannot run while the service is running on the same config: stop the service,
+or give the task a config with its own `runtime` folders.
+
+### The transcript
+
+`transcript.jsonl` is the record to read when you need to know what the model actually did: which
+commands it ran, what they printed, what it said and how many tokens it used. It has one JSON object
+per line, in the same format for Claude Code, Codex and OpenCode:
+
+| `type` | Fields |
+|---|---|
+| `start` | `version`, `tool`, `model`, `effort`, `prompt` |
+| `session` | `id`: the tool's own id for the conversation |
+| `message` | `text` the model wrote |
+| `reasoning` | `text` the model thought, when the tool shows it |
+| `tool_call` | `id`, `name`, `tool_name`, `input`, `output`, `failed`, `started_at`, `ended_at`, and when they apply `exit_code`, `files`, `parent` (the call that started a sub-agent) and `truncated` |
+| `traceway_call` | One `traceway` or `traceway-write` command the tool ran: `binary`, `argv` as the tool typed it, `project`, `exit_code`, `output` (what the CLI printed, before any pipe), `stderr`, `started_at`, `ended_at` |
+| `question` | `text` the tool asked with `ask-operator`, and the `answer` it got |
+| `error` | `message` the tool reported about itself |
+| `end` | `failure` (`kind` and `message`, or `null`) and `usage`: `input_tokens` (cached ones included), `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd` and `model_calls` |
+
+A shell command is `name: "shell"` with the command line in `input.command`, whichever tool ran it.
+Every other tool keeps its own name. `files` lists what a file tool touched. Codex reports no cost
+and no count of model calls, so those two are `null` for it. OpenCode reports a tool call only when it
+ends, so its `started_at` is when the call ended, and its `cost_usd` is the sum of what OpenCode
+priced each model request at.
+
+A `tool_call` is written when the call ends. A `traceway_call` or a `question` made inside a shell
+command is written before that command returns, so it always comes before the `tool_call` it
+belongs to.
+
+## Hooks
+
+A hook is a command of yours that the agent runs when something happens in a job: the coding tool
+ran a command, queried Traceway, asked a question, finished. Use hooks to watch what a model does, to
+enforce a rule of your own, or to answer the tool's questions from somewhere else.
+
+```yaml
+hooks:
+  # Stop any job that runs more than 40 Traceway commands.
+  - on: [traceway_call]
+    run: ["/usr/local/bin/sre-budget", "--max", "40"]
+  # Send the tool's questions to the on-call channel and wait for the reply.
+  - on: [question]
+    run: ["/usr/local/bin/ask-in-slack"]
+    timeout_seconds: 300
+```
+
+| Event | When |
+|---|---|
+| `start`, `end` | The coding tool starts, and ends. `end` carries the failure, if any, and the token totals. |
+| `message`, `reasoning` | The model wrote or thought something. |
+| `tool_call` | A tool call ended: a shell command, a file edit, a search. |
+| `traceway_call` | The tool ran `traceway` or `traceway-write`. |
+| `question` | The tool asked with `ask-operator`. |
+| `error` | The tool reported an error of its own. |
+
+The hook gets the event as one JSON object on standard input, in the format of
+[the transcript](#the-transcript), and the job in `TRACEWAY_SRE_JOB_ID`, `TRACEWAY_SRE_JOB_KEY` and
+`TRACEWAY_SRE_PROJECT_ID`. What it prints can steer the job:
+
+- `{"action": "stop", "reason": "..."}` ends the coding tool at once. A fix job then counts as a
+  failed attempt, and a task ends as failed with `CodingToolStoppedByHook` and your reason.
+- For a `question`, `{"answer": "..."}` or plain text is what the tool is told.
+
+Anything else is ignored. Hooks run one at a time, in the order things happened. A hook for
+`traceway_call` or `question` has finished before the tool sees its command return, so it can act
+between two of the tool's commands. The other hooks run while the tool goes on. A hook that fails or
+runs longer than `timeout_seconds` (30 by default) is logged and skipped: a broken hook never breaks
+a job.
+
+Hooks apply to fix jobs and to tasks. `ask-operator` exists in a job only when a hook listens for
+`question`. Without one the tool is told, as before, that nobody can answer.
+
+The Traceway agent benchmark runs its cases this way: one task per case against a seeded Traceway
+instance, with a hook that counts the tool's Traceway commands and answers its questions, graded on
+`answer.json`, the transcript and the patch. See
+[`cli/test/evals`](https://github.com/tracewayapp/traceway/tree/main/cli/test/evals) in the Traceway
+repository.
 
 `traceway-sre-agent help` lists every command.
 

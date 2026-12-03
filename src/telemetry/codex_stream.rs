@@ -39,7 +39,7 @@ pub struct CodexRecorder {
 
 /// Name and arguments of the tool an item stands for. `None` for what the
 /// agent only says.
-fn tool_of(item: &Value) -> Option<(String, Value)> {
+pub fn tool_of(item: &Value) -> Option<(String, Value)> {
     let kind = item.get("type").and_then(Value::as_str)?;
     let field = |name: &str| item.get(name).cloned().unwrap_or(Value::Null);
     Some(match kind {

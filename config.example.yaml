@@ -3,7 +3,7 @@
 # Only the lines marked "required" are needed. Everything else shows its default.
 
 agent:
-  # required. Which coding tool fixes the issue: claude-code or codex.
+  # required. Which coding tool fixes the issue: claude-code, codex or opencode.
   tool: claude-code
 
   # Model and reasoning effort, passed straight to the tool.
@@ -11,6 +11,9 @@ agent:
   #              effort is low, medium, high, xhigh or max.
   # Codex:       model is any model your Codex login can use.
   #              effort is the model_reasoning_effort value (low, medium, high, ...).
+  # OpenCode:    model is provider/model, such as openrouter/deepseek/deepseek-v4.1-flash.
+  #              effort is passed as --variant; a variant the model does not list is
+  #              ignored and the model's default applies.
   # Leave either out to use the tool's own default.
   model: opus
   effort: high
@@ -34,7 +37,13 @@ agent:
   # Extra raw arguments for the tool's command line.
   extra_args: []
 
-  # Binary name or absolute path. Defaults to `claude` or `codex`.
+  # Codex only. false leaves out --output-schema and puts the report's JSON
+  # schema in the prompt instead. Use it for a model reached through a custom
+  # model provider (OpenRouter, for example) that constrains every response
+  # to the schema and so never lets the model call a tool.
+  # structured_output: true
+
+  # Binary name or absolute path. Defaults to `claude`, `codex` or `opencode`.
   # binary: /opt/homebrew/bin/codex
 
 traceway:
@@ -126,6 +135,10 @@ forge:
   binary: gh
 
 # required. Which local repositories hold the code of which Traceway project.
+# A job works for the project its alert came from. Its coding tool may also
+# read the other projects listed here (`traceway ... --project <id>`), so a
+# crash in the mobile app can be followed into the backend. It cannot reach a
+# project that is not listed.
 projects:
   # Project id (uuid) or exact project name, as shown by `traceway projects list`.
   - traceway_project: My Backend
@@ -189,7 +202,8 @@ runtime:
 # every job as a trace, the daemon's log lines, failures and crashes as
 # issues, and the coding tool's conversation as AI traces. Leave the section
 # out to send nothing. With it, the coding tool is run with its event stream
-# on (Claude Code: --output-format stream-json, Codex: --json).
+# on (Claude Code: --output-format stream-json, Codex: --json). OpenCode runs
+# are not exported as AI traces yet; their jobs and transcripts are.
 # telemetry:
 #   # required. Base URL of the Traceway instance that receives the data.
 #   # It can be the instance the agent watches, or another one.
@@ -213,3 +227,16 @@ runtime:
 #   #        source code and production data the tool looked at.
 #   # false: only names, timings, token counts and costs are sent.
 #   capture_content: true
+
+# Optional. Commands of yours to run when something happens in a job. Each one
+# gets the event as JSON on standard input, and may print
+# {"action": "stop", "reason": "..."} to end the coding tool, or the answer
+# to a question. See "Hooks" in the README.
+# hooks:
+#   # Events: start, message, reasoning, tool_call, traceway_call, question,
+#   # error, end.
+#   - on: [traceway_call]
+#     # The command and its arguments. Not run through a shell.
+#     run: ["/usr/local/bin/my-hook", "--flag"]
+#     # Give up on the hook after this long.
+#     timeout_seconds: 30

@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
-    AgentFailure, AgentRequest, AgentRun, CodingAgent, FailureKind, SCRUBBED_ENV, parse_report,
-    path_with_prefix, report_schema, save_log, timeout,
+    AgentFailure, AgentRequest, AgentRun, CodingAgent, FailureKind, SCRUBBED_ENV, failure_parts,
+    parse_output, path_with_prefix, prompt_with_schema, save_log, timeout,
 };
 use crate::config::{AgentConfig, PermissionMode};
 use crate::exec::{Cmd, tail};
@@ -84,7 +84,7 @@ impl CodingAgent for Codex {
         std::fs::create_dir_all(&request.scratch_dir)?;
         let schema_path = request.scratch_dir.join("report-schema.json");
         let last_path = request.scratch_dir.join("codex-last-message.json");
-        std::fs::write(&schema_path, report_schema().to_string())?;
+        std::fs::write(&schema_path, request.output_schema().to_string())?;
         let _ = std::fs::remove_file(&last_path);
 
         let mut cmd = self.base();
@@ -103,44 +103,64 @@ impl CodingAgent for Codex {
                 cmd = cmd.arg("--dangerously-bypass-approvals-and-sandbox");
             }
         }
-        cmd = cmd
-            .arg("--output-schema")
-            .arg(&schema_path)
-            .arg("-o")
-            .arg(&last_path)
-            .arg("-C")
-            .arg(&request.cwd);
+        if self.cfg.structured_output {
+            cmd = cmd.arg("--output-schema").arg(&schema_path);
+        }
+        cmd = cmd.arg("-o").arg(&last_path).arg("-C").arg(&request.cwd);
         for dir in request.extra_dirs.iter().chain(&request.sandbox_writable) {
             cmd = cmd.arg("--add-dir").arg(dir);
         }
         // With telemetry on, Codex prints its events as JSON lines and the
-        // recorder turns them into spans. The report still comes from `-o`.
+        // recorder turns them into spans. A transcript reads the same lines.
+        // The report still comes from `-o`.
         let recorder = crate::telemetry::codex_recorder(&request.prompt);
-        if let Some(recorder) = &recorder {
-            cmd = cmd.arg("--json").on_stdout_line(recorder.sink());
+        let observer = request.observer(&self.cfg);
+        if recorder.is_some() || observer.is_some() {
+            let mut spans = recorder.as_ref().map(|recorder| recorder.sink());
+            let observer = observer.clone();
+            cmd = cmd.arg("--json").on_stdout_line(move |line| {
+                if let Some(observer) = &observer {
+                    observer.feed(line);
+                }
+                spans.as_mut().is_none_or(|sink| sink(line))
+            });
         }
         cmd = cmd.args(&self.cfg.extra_args);
         cmd = cmd
             .cwd(&request.cwd)
             .env("PATH", path_with_prefix(&request.path_prefix))
-            .stdin(request.prompt.clone())
+            .stdin(prompt_for(&self.cfg, request))
             .timeout(timeout(&self.cfg))
             .own_group();
         for key in SCRUBBED_ENV {
             cmd = cmd.env_remove(key);
         }
 
+        if let Some(observer) = &observer {
+            cmd = cmd.stop_on(observer.stop_signal());
+        }
         let display = cmd.display();
         let result = match cmd.run().await {
             Ok(out) => {
                 save_log(&request.log_path, &display, &out.stdout, &out.stderr);
-                self.read_result(&out, &last_path)
+                match observer.as_ref().and_then(|o| o.stop_reason()) {
+                    Some(reason) => Err(AgentFailure::error(FailureKind::Stopped, reason, &out)),
+                    None => self.read_result(request, &out, &last_path),
+                }
             }
             Err(err) => Err(err),
         };
         // A run that timed out or crashed is still exported, with the reason.
         if let Some(recorder) = &recorder {
             recorder.finish(result.as_ref().err().map(crate::telemetry::run_failure));
+        }
+        if let Some(observer) = &observer {
+            let failure = result.as_ref().err().map(failure_parts);
+            observer.finish(
+                failure
+                    .as_ref()
+                    .map(|(kind, message)| (kind.as_str(), message.as_str())),
+            );
         }
         result
     }
@@ -151,6 +171,7 @@ impl Codex {
     /// none.
     fn read_result(
         &self,
+        request: &AgentRequest,
         out: &crate::exec::Output,
         last_path: &std::path::Path,
     ) -> Result<AgentRun> {
@@ -176,15 +197,25 @@ impl Codex {
                 out,
             ));
         }
-        let report = parse_report(&Value::String(last))
+        let (report, answer) = parse_output(request, &Value::String(last))
             .context("Codex finished without a usable report")
             .map_err(|err| AgentFailure::error(FailureKind::BadReport, format!("{err:#}"), out))?;
         Ok(AgentRun {
             report,
+            answer,
             cost_usd: None,
             turns: None,
             session_id: None,
             denied_commands: Vec::new(),
         })
     }
+}
+
+/// The prompt Codex gets. Without `--output-schema` the schema goes into the
+/// prompt.
+fn prompt_for(cfg: &AgentConfig, request: &AgentRequest) -> String {
+    if cfg.structured_output {
+        return request.prompt.clone();
+    }
+    prompt_with_schema(request)
 }
