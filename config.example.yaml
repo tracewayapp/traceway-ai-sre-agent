@@ -25,7 +25,7 @@ agent:
   # max_budget_usd: 10
 
   # restricted: the tool may edit files in the worktree, run read-only
-  #             commands (traceway, jq, git diff/log/show, rg, grep, ls) and
+  #             commands (traceway, jq, git diff/log/show, rg, grep, ls, cat) and
   #             the allowed_commands of each repo. Nothing else.
   # bypass:     the tool may run anything. Only use this on a throwaway machine.
   permission_mode: restricted
