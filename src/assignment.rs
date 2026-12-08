@@ -2,13 +2,14 @@
 //! model and result sink. Each verification happens in a fresh task.
 use crate::agent::AgentReport;
 use anyhow::{Context, Result, bail, ensure};
+use coverage::{Changed, Coverage, Runner, Tally};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +17,8 @@ use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod coverage;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct FileEdit {
@@ -66,6 +69,27 @@ struct Diagnosis {
     summary: String,
     #[serde(default)]
     edits: Vec<SnippetEdit>,
+}
+
+/// The model's JSON without its null fields, so each takes its default: a
+/// model writing `"edits": null` means none, not a broken answer.
+fn without_nulls(v: Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, without_nulls(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|v| !v.is_null())
+                .map(without_nulls)
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// A failure the host may retry later, such as a model provider outage.
@@ -215,7 +239,16 @@ pub fn run(broker: &dyn JobBroker) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("repo");
     fs::create_dir(&root)?;
-    let files = unpack(&root, broker.archive()?)?;
+    // The snapshot is downloaded whole before it is unpacked, so a dropped
+    // connection is a retryable failure rather than a broken archive.
+    let mut snapshot = tempfile::tempfile_in(temp.path())?;
+    io::copy(&mut broker.archive()?.take((128 << 20) + 1), &mut snapshot).map_err(|e| {
+        anyhow::anyhow!(Retryable(format!(
+            "repository snapshot download failed: {e}"
+        )))
+    })?;
+    snapshot.seek(io::SeekFrom::Start(0))?;
+    let files = unpack(&root, Box::new(snapshot))?;
     match spec.phase.as_str() {
         "investigate" => {
             let p = investigate(broker, &spec, &files)?;
@@ -227,15 +260,24 @@ pub fn run(broker: &dyn JobBroker) -> Result<()> {
                 p.report.is_fixed() && !p.edits.is_empty() && p.edits.len() <= MAX_EDITS,
                 "invalid patch"
             );
+            let mut changed = Vec::new();
             for e in p.edits {
                 let path = files.get(&e.path).context("unsupported file")?;
-                ensure!(blob(&fs::read(path)?) == e.original, "base blob mismatch");
+                let before = fs::read(path)?;
+                ensure!(blob(&before) == e.original, "base blob mismatch");
                 ensure!(e.content.len() <= 96 << 10, "change too large");
-                fs::write(path, e.content)?;
+                fs::write(path, &e.content)?;
+                changed.push(Changed::new(
+                    e.path,
+                    &String::from_utf8_lossy(&before),
+                    e.content,
+                ));
             }
             fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
-            let ok = verify(&root, &spec.profile)?;
-            broker.finish(json!({ "verified": ok }))
+            let v = verify(&root, &spec.profile, &changed)?;
+            broker.finish(
+                json!({ "verified": v.passed, "untestable": v.untestable, "coverage": v.coverage }),
+            )
         }
         _ => bail!("unsupported job phase"),
     }
@@ -310,8 +352,9 @@ fn investigate(
         context.push_str("\nSearch hits in other files:\n");
         context.push_str(&hits);
     }
-    let mut diagnosis: Diagnosis = serde_json::from_value(broker.consult("diagnose", &context)?)
-        .context("invalid diagnosis")?;
+    let mut diagnosis: Diagnosis =
+        serde_json::from_value(without_nulls(broker.consult("diagnose", &context)?))
+            .context("invalid diagnosis")?;
     ensure!(
         !diagnosis.report.title.trim().is_empty() && !diagnosis.summary.trim().is_empty(),
         "invalid report"
@@ -324,11 +367,17 @@ fn investigate(
                 let retry = format!(
                     "{context}\n\nYour previous answer's edits could not be applied: {err:#}. Answer again with the complete JSON, copying every find snippet exactly from the files above."
                 );
-                let repaired: Diagnosis =
-                    serde_json::from_value(broker.consult("diagnose", &retry)?)
-                        .context("invalid diagnosis")?;
-                if !repaired.report.title.trim().is_empty() && !repaired.summary.trim().is_empty() {
-                    diagnosis = repaired;
+                // The repair is optional: when it fails, the first diagnosis is
+                // still worth an issue, without its change (its edits fail below).
+                let repaired = broker
+                    .consult("diagnose", &retry)
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<Diagnosis>(without_nulls(v)).ok());
+                if let Some(r) = repaired
+                    && !r.report.title.trim().is_empty()
+                    && !r.summary.trim().is_empty()
+                {
+                    diagnosis = r;
                 }
                 match apply_edits(&contents, &diagnosis.edits) {
                     Ok(applied) if diagnosis.report.is_fixed() => edits = applied,
@@ -353,6 +402,9 @@ fn investigate(
         }
         report.status = "not_fixed".into();
         edits.clear();
+    } else {
+        // The model may write "Fixed": the gateway takes exactly fixed or not_fixed.
+        report.status = "fixed".into();
     }
     Ok(Proposal {
         report,
@@ -465,13 +517,20 @@ pub fn apply_edits(
         let current = changed
             .entry(e.path.as_str())
             .or_insert_with(|| original.clone());
-        let count = current.matches(e.find.as_str()).count();
+        // The model writes snippets with \n; a file with Windows line endings has \r\n.
+        let (find, replace) = if !current.contains(e.find.as_str()) && current.contains("\r\n") {
+            let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+            (crlf(&e.find), crlf(&e.replace))
+        } else {
+            (e.find.clone(), e.replace.clone())
+        };
+        let count = current.matches(find.as_str()).count();
         ensure!(
             count == 1,
             "the find text for {} occurs {count} times, not once",
             e.path
         );
-        *current = current.replacen(e.find.as_str(), &e.replace, 1);
+        *current = current.replacen(find.as_str(), &replace, 1);
     }
     let mut out = Vec::new();
     for (path, content) in changed {
@@ -495,6 +554,11 @@ fn suggested_change(edits: &[SnippetEdit]) -> String {
     // Markdown ends a line at \r too, and a fence at a run of backticks as long
     // as its own: model-written text must not be able to close either early.
     fn lines(s: &str) -> impl Iterator<Item = &str> {
+        // A snippet's final line ending ends its last line, not another, empty one.
+        let s = s
+            .strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix(['\r', '\n']))
+            .unwrap_or(s);
         s.split("\r\n").flat_map(|l| l.split(['\r', '\n']))
     }
     fn ticks(s: &str) -> usize {
@@ -518,68 +582,88 @@ fn suggested_change(edits: &[SnippetEdit]) -> String {
     out
 }
 
-/// The test runner `draft-pr` uses: Go modules, then Node packages, then
-/// Python unittest when the repository has test files.
-pub fn detect_profile(root: &Path) -> Option<&'static str> {
-    if root.join("go.mod").is_file() {
-        return Some("go-test");
-    }
-    if root.join("package.json").is_file() {
-        return Some("node-test");
-    }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).ok()?.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || name == "node_modules" || name == "vendor" {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if name.starts_with("test") && name.ends_with(".py") {
-                return Some("python-unittest");
-            }
-        }
-    }
-    None
+/// What verification found: whether the repository's tests passed with the
+/// fix, whether there was a runner for its files at all, and whether the
+/// tests ran the lines it changes.
+struct Verdict {
+    passed: bool,
+    untestable: bool,
+    coverage: Coverage,
 }
 
-fn verify(root: &Path, profile: &str) -> Result<bool> {
-    let profile = if profile == "draft-pr" {
-        // No test runner we can use: the fix becomes an issue, not a PR.
-        match detect_profile(root) {
-            Some(p) => p,
-            None => return Ok(false),
+fn verify(root: &Path, profile: &str, changed: &[Changed]) -> Result<Verdict> {
+    let paths: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();
+    // No test runner we can use for these files: the fix becomes an issue, not a PR.
+    let Some((runner, dir)) = coverage::runner(root, profile, &paths) else {
+        return Ok(Verdict {
+            passed: false,
+            untestable: true,
+            coverage: Coverage::unknown(),
+        });
+    };
+    let sandbox = Sandbox::new()?;
+    let home = sandbox.home.clone();
+    let out = |name: &str| home.join(name).to_string_lossy().into_owned();
+    let (program, args, env): (&str, Vec<String>, Vec<(&str, String)>) = match runner {
+        Runner::Python => {
+            let files: Vec<String> = changed
+                .iter()
+                .map(|c| coverage::real_path(root, &c.path))
+                .collect();
+            (
+                "python3",
+                vec!["-c".into(), coverage::PYTHON_RUNNER.into()],
+                vec![
+                    ("TRACEWAY_COVER_FILES", serde_json::to_string(&files)?),
+                    ("TRACEWAY_COVER_OUT", out(coverage::PYTHON_HITS)),
+                ],
+            )
         }
-    } else {
-        profile
-    };
-    let (program, args): (&str, &[&str]) = match profile {
-        "python-unittest" => (
-            "python3",
-            &[
-                "-c",
-                "import sys, unittest; result = unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('.')); sys.exit(0 if result.wasSuccessful() and result.testsRun > len(result.skipped) else 1)",
-            ],
+        Runner::Go => (
+            "go",
+            ["test", "-count=1", "-json", "-coverpkg=./..."]
+                .map(String::from)
+                .into_iter()
+                .chain([
+                    format!("-coverprofile={}", out(coverage::GO_PROFILE)),
+                    "./...".into(),
+                ])
+                .collect(),
+            vec![],
         ),
-        "go-test" => ("go", &["test", "-count=1", "-json", "./..."]),
-        "node-test" => ("node", &["--test", "--test-reporter=tap"]),
-        _ => bail!("unsupported test profile"),
+        Runner::Node => (
+            "node",
+            vec!["--test".into(), "--test-reporter=tap".into()],
+            vec![("NODE_V8_COVERAGE", out(coverage::NODE_DIR))],
+        ),
     };
-    let run = run_sandboxed(root, program, args, TEST_TIME)?;
-    Ok(run.passed() && has_passing_test(profile, &run.output))
+    let mut tally = Tally::new(runner);
+    let run = sandbox.run(&dir, program, &args, &env, TEST_TIME, &mut |chunk| {
+        tally.feed(chunk)
+    })?;
+    Ok(Verdict {
+        passed: run.passed() && tally.passed(),
+        untestable: false,
+        coverage: coverage::measure(runner, root, &dir, &home, changed),
+    })
 }
 
 /// How long the repository's tests may run. The whole task has 780 seconds.
 const TEST_TIME: Duration = Duration::from_secs(300);
-/// How much test output the runner reads.
-const OUTPUT_LIMIT: usize = 4 << 20;
 /// How long the runner still reads after the test command exits, for output
 /// its last processes are flushing.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const SANDBOX_PATH: &str = "/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin";
+
+/// The tests' PATH. Local test runs (unprivileged-verify, never a release
+/// image) may name toolchains installed elsewhere in TRACEWAY_SANDBOX_PATH.
+fn sandbox_path() -> String {
+    #[cfg(feature = "unprivileged-verify")]
+    if let Ok(path) = std::env::var("TRACEWAY_SANDBOX_PATH") {
+        return path;
+    }
+    SANDBOX_PATH.to_owned()
+}
 #[cfg(not(feature = "unprivileged-verify"))]
 const NOBODY: u32 = 65534;
 
@@ -592,14 +676,11 @@ enum Ending {
     TimedOut,
     /// It exited, but processes it left behind kept its output open.
     OutputHeld,
-    /// It wrote more than [`OUTPUT_LIMIT`].
-    TooMuchOutput,
 }
 
 struct SandboxRun {
     ending: Ending,
     status: ExitStatus,
-    output: Vec<u8>,
 }
 
 impl SandboxRun {
@@ -608,65 +689,86 @@ impl SandboxRun {
     }
 }
 
-/// Runs `program` in the repository the way its tests run: as `nobody`
-/// (see [`drop_privileges`]), with an empty environment, without network and
-/// in its own process group. The runner stops waiting when `limit` is up,
-/// even if a process that left the group keeps the output open, and kills
-/// whatever the command left running before it returns.
-fn run_sandboxed(root: &Path, program: &str, args: &[&str], limit: Duration) -> Result<SandboxRun> {
-    let scratch = tempfile::tempdir()?;
-    let home = scratch.path().join("home");
-    fs::create_dir(&home)?;
-    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o755))?;
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(root)
-        .env_clear()
-        .env("PATH", SANDBOX_PATH)
-        .env("HOME", &home)
-        .env("TMPDIR", &home)
-        .env("GOTOOLCHAIN", "local")
-        .env("GOPROXY", "off")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-    drop_privileges(&mut cmd, &home)?;
-    let deadline = Instant::now() + limit;
-    let mut child = cmd.spawn().context("cannot start the tests")?;
-    let pid = child.id() as libc::pid_t;
-    let stdout = child.stdout.take().context("missing verifier output")?;
-    let (tx, rx) = mpsc::channel();
-    // Not joined: under unprivileged-verify a process that left the group
-    // survives and can keep the pipe open for good.
-    let reader = thread::Builder::new()
-        .name("verifier-output".into())
-        .spawn(move || forward_output(stdout, tx));
-    let mut output = Vec::new();
-    let ending = reader.map(|_| wait_for_tests(pid, &rx, &mut output, deadline));
-    // The child is not reaped yet, so its pid still names its process group.
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
-    let _ = child.kill();
-    kill_leftovers();
-    let status = child.wait()?;
-    let ending = ending.context("cannot read the test output")?;
-    Ok(SandboxRun {
-        ending,
-        status,
-        output,
-    })
+/// One test run's sandbox: a scratch home that only the tests may write,
+/// where they also leave their coverage.
+struct Sandbox {
+    _scratch: tempfile::TempDir,
+    home: PathBuf,
 }
 
-/// Sends the command's output in chunks; the channel closes at end of file
-/// or after [`OUTPUT_LIMIT`] bytes.
-fn forward_output(mut from: ChildStdout, to: mpsc::Sender<Vec<u8>>) {
+impl Sandbox {
+    fn new() -> Result<Sandbox> {
+        let scratch = tempfile::tempdir()?;
+        let home = scratch.path().join("home");
+        fs::create_dir(&home)?;
+        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o755))?;
+        Ok(Sandbox {
+            _scratch: scratch,
+            home,
+        })
+    }
+
+    /// Runs `program` in `dir` the way the repository's tests run: as
+    /// `nobody` (see [`drop_privileges`]), with an empty environment but
+    /// `env`, without network and in its own process group. `sink` gets the
+    /// output as it arrives, however much there is. The runner stops waiting
+    /// when `limit` is up, even if a process that left the group keeps the
+    /// output open, and kills whatever the command left running before it
+    /// returns.
+    fn run(
+        &self,
+        dir: &Path,
+        program: &str,
+        args: &[String],
+        env: &[(&str, String)],
+        limit: Duration,
+        sink: &mut dyn FnMut(&[u8]),
+    ) -> Result<SandboxRun> {
+        let home = &self.home;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", sandbox_path())
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOPROXY", "off")
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        drop_privileges(&mut cmd, home)?;
+        let deadline = Instant::now() + limit;
+        let mut child = cmd.spawn().context("cannot start the tests")?;
+        let pid = child.id() as libc::pid_t;
+        let stdout = child.stdout.take().context("missing verifier output")?;
+        // Bounded: a test writing faster than the tally reads waits for it.
+        let (tx, rx) = mpsc::sync_channel(16);
+        // Not joined: under unprivileged-verify a process that left the group
+        // survives and can keep the pipe open for good.
+        let reader = thread::Builder::new()
+            .name("verifier-output".into())
+            .spawn(move || forward_output(stdout, tx));
+        let ending = reader.map(|_| wait_for_tests(pid, &rx, sink, deadline));
+        // The child is not reaped yet, so its pid still names its process group.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = child.kill();
+        kill_leftovers();
+        let status = child.wait()?;
+        let ending = ending.context("cannot read the test output")?;
+        Ok(SandboxRun { ending, status })
+    }
+}
+
+/// Sends the command's output in chunks; the channel closes at end of file.
+fn forward_output(mut from: ChildStdout, to: mpsc::SyncSender<Vec<u8>>) {
     let mut buf = vec![0; 64 << 10];
-    let mut total = 0;
-    while total <= OUTPUT_LIMIT {
+    loop {
         match from.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
-                total += n;
                 if to.send(buf[..n].to_vec()).is_err() {
                     return;
                 }
@@ -677,22 +779,19 @@ fn forward_output(mut from: ChildStdout, to: mpsc::Sender<Vec<u8>>) {
     }
 }
 
-/// Collects output until the command has exited and its output closed, or
-/// until the deadline, whichever comes first. After the command exits, a
+/// Hands output to `sink` until the command has exited and its output closed,
+/// or until the deadline, whichever comes first. After the command exits, a
 /// process it left gets [`EXIT_GRACE`] to close the output.
 fn wait_for_tests(
     pid: libc::pid_t,
     rx: &mpsc::Receiver<Vec<u8>>,
-    output: &mut Vec<u8>,
+    sink: &mut dyn FnMut(&[u8]),
     deadline: Instant,
 ) -> Ending {
     const POLL: Duration = Duration::from_millis(50);
     let mut eof = false;
     let mut exited_at: Option<Instant> = None;
     loop {
-        if output.len() > OUTPUT_LIMIT {
-            return Ending::TooMuchOutput;
-        }
         if exited_at.is_none() && has_exited(pid) {
             exited_at = Some(Instant::now());
         }
@@ -714,7 +813,7 @@ fn wait_for_tests(
             continue;
         }
         match rx.recv_timeout(wait) {
-            Ok(chunk) => output.extend_from_slice(&chunk),
+            Ok(chunk) => sink(&chunk),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => eof = true,
         }
@@ -768,6 +867,11 @@ fn drop_privileges(cmd: &mut Command, home: &Path) -> Result<()> {
 /// still without network. Release images are built without this feature.
 #[cfg(feature = "unprivileged-verify")]
 fn drop_privileges(cmd: &mut Command, _home: &Path) -> Result<()> {
+    // As root this would run a repository's tests as root.
+    ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "unprivileged-verify runs tests as the current user, which must not be root"
+    );
     let filter = no_network::Filter::new()?;
     unsafe {
         cmd.pre_exec(move || confine(&filter));
@@ -1014,28 +1118,9 @@ mod no_network {
     }
 }
 
-fn has_passing_test(profile: &str, output: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(output);
-    match profile {
-        // The Python runner checks the unittest result before exiting.
-        "python-unittest" => true,
-        "go-test" => text.lines().any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|event| {
-                event["Action"] == "pass" && event["Test"].as_str().is_some_and(|s| !s.is_empty())
-            })
-        }),
-        "node-test" => text.lines().any(|line| {
-            line.strip_prefix("# pass ")
-                .and_then(|n| n.trim().parse::<usize>().ok())
-                .is_some_and(|n| n > 0)
-        }),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Proposal, SnippetEdit, apply_edits, blob, has_passing_test, stack_hints};
+    use super::{Proposal, SnippetEdit, apply_edits, blob, stack_hints};
     use std::collections::BTreeMap;
     use std::io;
     use std::path::PathBuf;
@@ -1114,6 +1199,17 @@ mod tests {
         assert!(out.contains("\n`````diff\n-a\n-```\n-![x]"), "{out}");
         assert!(out.contains("\n+````\n+b\n`````\n"), "{out}");
         assert!(out.contains("` pricing.py `"), "{out}");
+        // Whole lines, as models write them, show no empty extra line.
+        let edit = SnippetEdit {
+            path: "pricing.py".into(),
+            find: "    return t // q\n".into(),
+            replace: "    if q == 0:\n        return 0\n    return t // q\n".into(),
+        };
+        let out = super::suggested_change(&[edit]);
+        assert!(
+            out.contains("```diff\n-    return t // q\n+    if q == 0:\n+        return 0\n+    return t // q\n```\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1135,19 +1231,6 @@ mod tests {
             stack_hints("at pricing.py:9", &files),
             vec!["src/pricing.py"]
         );
-    }
-
-    #[test]
-    fn draft_pr_detects_the_test_runner() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(super::detect_profile(dir.path()), None);
-        std::fs::create_dir(dir.path().join("tests")).unwrap();
-        std::fs::write(dir.path().join("tests/test_fee.py"), "").unwrap();
-        assert_eq!(super::detect_profile(dir.path()), Some("python-unittest"));
-        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-        assert_eq!(super::detect_profile(dir.path()), Some("node-test"));
-        std::fs::write(dir.path().join("go.mod"), "module x").unwrap();
-        assert_eq!(super::detect_profile(dir.path()), Some("go-test"));
     }
 
     #[test]
@@ -1179,18 +1262,106 @@ mod tests {
         assert!(apply_edits(&contents, &[other]).is_err(), "file not shown");
     }
 
+    /// Answers each model stage from a script, in order; an exhausted script fails.
+    struct Scripted(std::cell::RefCell<Vec<anyhow::Result<serde_json::Value>>>);
+    impl super::JobBroker for Scripted {
+        fn assignment(&self) -> anyhow::Result<super::Assignment> {
+            unreachable!()
+        }
+        fn archive(&self) -> anyhow::Result<Box<dyn io::Read>> {
+            unreachable!()
+        }
+        fn consult(&self, _: &str, _: &str) -> anyhow::Result<serde_json::Value> {
+            let mut script = self.0.borrow_mut();
+            if script.is_empty() {
+                anyhow::bail!("no more answers")
+            }
+            script.remove(0)
+        }
+        fn finish(&self, _: serde_json::Value) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn investigation(
+        profile: &str,
+        answers: Vec<anyhow::Result<serde_json::Value>>,
+    ) -> anyhow::Result<Proposal> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pricing.py");
+        std::fs::write(&path, "def fee(q):\n    return 10 // q\n").unwrap();
+        let files = BTreeMap::from([("pricing.py".to_string(), path)]);
+        let spec: super::Assignment = serde_json::from_value(serde_json::json!({
+            "version": super::VERSION, "phase": "investigate", "profile": profile,
+            "subject": "ZeroDivisionError", "evidence": "File \"pricing.py\", line 2", "proposal": null
+        }))
+        .unwrap();
+        super::investigate(&Scripted(std::cell::RefCell::new(answers)), &spec, &files)
+    }
+
     #[test]
-    fn empty_successful_suites_cannot_verify_a_fix() {
-        assert!(!has_passing_test(
-            "go-test",
-            br#"{"Action":"pass","Package":"example"}"#
-        ));
-        assert!(has_passing_test(
-            "go-test",
-            br#"{"Action":"pass","Test":"TestFee"}"#
-        ));
-        assert!(!has_passing_test("node-test", b"# tests 0\n# pass 0\n"));
-        assert!(has_passing_test("node-test", b"# tests 1\n# pass 1\n"));
+    fn snippets_match_files_with_windows_line_endings() {
+        let mut contents = BTreeMap::new();
+        contents.insert(
+            "fee.py".to_owned(),
+            "def fee(q):\r\n    return 10 / q\r\n".to_owned(),
+        );
+        let edit = SnippetEdit {
+            path: "fee.py".into(),
+            find: "    return 10 / q\n".into(),
+            replace: "    if q == 0:\n        return 0\n    return 10 / q\n".into(),
+        };
+        let out = apply_edits(&contents, &[edit]).unwrap();
+        assert_eq!(
+            out[0].content,
+            "def fee(q):\r\n    if q == 0:\r\n        return 0\r\n    return 10 / q\r\n"
+        );
+    }
+
+    #[test]
+    fn a_sloppy_model_answer_still_reports() {
+        // "Fixed" in another case and null fields are what models write.
+        let p = investigation(
+            "draft-pr",
+            vec![
+                Ok(serde_json::json!({ "paths": null, "search": null })),
+                Ok(serde_json::json!({
+                    "status": "Fixed", "title": "Guard zero quantity", "summary": "Divides by q.",
+                    "impact": null, "edits": [{ "path": "pricing.py", "find": "10 // q", "replace": "10 // max(q, 1)" }]
+                })),
+            ],
+        )
+        .unwrap();
+        assert_eq!(p.report.status, "fixed");
+        assert_eq!(p.edits.len(), 1);
+        let p = investigation(
+            "draft-pr",
+            vec![
+                Ok(serde_json::json!({})),
+                Ok(serde_json::json!({ "status": "not_fixed", "title": "Unknown", "summary": "Not enough evidence.", "edits": null })),
+            ],
+        )
+        .unwrap();
+        assert_eq!(p.report.status, "not_fixed");
+    }
+
+    #[test]
+    fn a_failed_repair_call_still_publishes_the_cause() {
+        let p = investigation(
+            "draft-pr",
+            vec![
+                Ok(serde_json::json!({})),
+                Ok(serde_json::json!({
+                    "status": "fixed", "title": "Guard zero quantity", "summary": "Divides by q.",
+                    "edits": [{ "path": "pricing.py", "find": "not in the file", "replace": "x" }]
+                })),
+                Err(anyhow::anyhow!("the model provider is unavailable")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(p.report.status, "not_fixed");
+        assert!(p.edits.is_empty());
+        assert!(p.summary.contains("could not be applied"), "{}", p.summary);
     }
 
     /// Runs the filter the way the kernel does, for both ABIs on any host.
@@ -1287,8 +1458,26 @@ mod tests {
         dir
     }
 
+    /// Runs a command in a fresh sandbox and keeps all its output.
+    fn run_sandboxed(
+        dir: &std::path::Path,
+        program: &str,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> (super::SandboxRun, Vec<u8>) {
+        let sandbox = super::Sandbox::new().unwrap();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut output = Vec::new();
+        let run = sandbox
+            .run(dir, program, &args, &[], limit, &mut |c| {
+                output.extend_from_slice(c)
+            })
+            .unwrap();
+        (run, output)
+    }
+
     fn on_sandbox_path(tool: &str) -> bool {
-        super::SANDBOX_PATH
+        super::sandbox_path()
             .split(':')
             .any(|dir| std::path::Path::new(dir).join(tool).is_file())
     }
@@ -1299,7 +1488,6 @@ mod tests {
         ignore = "drops to nobody, so needs root"
     )]
     fn sandboxed_tests_cannot_open_network_sockets() {
-        use super::run_sandboxed;
         use std::time::Duration;
         let _one = one_sandbox_at_a_time();
         let repo = sandbox_repo();
@@ -1326,23 +1514,113 @@ print(
     "ok" if ring >= 0 else errno.errorcode[ctypes.get_errno()],
 )
 "#;
-            let run = run_sandboxed(repo.path(), "python3", &["-c", script], limit).unwrap();
+            let (run, output) = run_sandboxed(repo.path(), "python3", &["-c", script], limit);
             assert!(run.passed(), "{:?} {:?}", run.ending, run.status);
             assert_eq!(
-                String::from_utf8_lossy(&run.output).trim(),
+                String::from_utf8_lossy(&output).trim(),
                 "EACCES EACCES EACCES EACCES EACCES ok ok ENOSYS"
             );
         } else {
             let script = "use Socket; print socket(my $s, AF_INET, SOCK_STREAM, 0) ? 'ok' : $!{EACCES} ? 'EACCES' : $!+0; print socket(my $u, AF_UNIX, SOCK_STREAM, 0) ? ' ok' : ' failed'";
-            let run = run_sandboxed(repo.path(), "perl", &["-e", script], limit).unwrap();
+            let (run, output) = run_sandboxed(repo.path(), "perl", &["-e", script], limit);
             assert!(run.passed(), "{:?} {:?}", run.ending, run.status);
-            assert_eq!(String::from_utf8_lossy(&run.output), "EACCES ok");
+            assert_eq!(String::from_utf8_lossy(&output), "EACCES ok");
         }
         // Ordinary work still runs: a shell writing and reading a file.
         let script = r#"echo fine > "$HOME/note" && cat "$HOME/note""#;
-        let run = run_sandboxed(repo.path(), "sh", &["-c", script], limit).unwrap();
+        let (run, output) = run_sandboxed(repo.path(), "sh", &["-c", script], limit);
         assert!(run.passed(), "{:?} {:?}", run.ending, run.status);
-        assert_eq!(run.output, b"fine\n");
+        assert_eq!(output, b"fine\n");
+    }
+
+    /// Each runner on its real toolchain: the suite passes, and coverage tells
+    /// a changed line the tests ran from one they did not.
+    #[test]
+    #[cfg_attr(
+        not(feature = "unprivileged-verify"),
+        ignore = "drops to nobody, so needs root"
+    )]
+    fn verification_says_whether_the_tests_ran_the_change() {
+        use super::coverage::Changed;
+        let _one = one_sandbox_at_a_time();
+        /// A tool, the file a fix changes, the other files of the repository,
+        /// the file before the fix, and an edit the test runs and one it does not.
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a str,
+            [(&'a str, &'a str); 2],
+        );
+        let cases: [Case; 3] = [
+            (
+                "go",
+                "fee.go",
+                &[
+                    ("go.mod", "module example.com/fee\n\ngo 1.21\n"),
+                    (
+                        "fee_test.go",
+                        "package fee\n\nimport \"testing\"\n\nfunc TestFee(t *testing.T) {\n\tif Fee(2) != 5 {\n\t\tt.Fatal(\"fee\")\n\t}\n}\n",
+                    ),
+                ],
+                "package fee\n\nfunc Fee(q int) int {\n\tif q < 0 {\n\t\treturn -1\n\t}\n\treturn 10 / q\n}\n",
+                [
+                    ("\treturn 10 / q\n", "\treturn 10 / max(q, 1)\n"),
+                    ("\t\treturn -1\n", "\t\treturn 0\n"),
+                ],
+            ),
+            (
+                "node",
+                "fee.js",
+                &[
+                    ("package.json", "{}\n"),
+                    (
+                        "test/fee.test.js",
+                        "const test = require('node:test')\nconst assert = require('node:assert')\nconst { fee } = require('../fee')\ntest('fee', () => {\n  assert.strictEqual(fee(2), 5)\n})\n",
+                    ),
+                ],
+                "function fee(q) {\n  if (q < 0) {\n    return -1\n  }\n  return 10 / q\n}\nmodule.exports = { fee }\n",
+                [
+                    ("  return 10 / q\n", "  return 10 / Math.max(q, 1)\n"),
+                    ("    return -1\n", "    return 0\n"),
+                ],
+            ),
+            (
+                "python3",
+                "fee.py",
+                &[(
+                    "test_fee.py",
+                    "import unittest\nfrom fee import fee\n\nclass FeeTest(unittest.TestCase):\n    def test_fee(self):\n        self.assertEqual(fee(2), 5)\n",
+                )],
+                "def fee(q):\n    if q < 0:\n        return -1\n    return 10 / q\n",
+                [
+                    ("    return 10 / q\n", "    return 10 / max(q, 1)\n"),
+                    ("        return -1\n", "        return 0\n"),
+                ],
+            ),
+        ];
+        for (tool, path, files, before, [ran, not_ran]) in cases {
+            if !on_sandbox_path(tool) {
+                continue;
+            }
+            for ((find, replace), state) in [(ran, "ran"), (not_ran, "not_ran")] {
+                let repo = sandbox_repo();
+                for (name, content) in files {
+                    let file = repo.path().join(name);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, content).unwrap();
+                }
+                let after = before.replacen(find, replace, 1);
+                std::fs::write(repo.path().join(path), &after).unwrap();
+                let changed = [Changed::new(path.into(), before, after)];
+                let v = super::verify(repo.path(), "draft-pr", &changed).unwrap();
+                assert!(v.passed && !v.untestable, "{tool}: the suite passes");
+                assert_eq!(v.coverage.state, state, "{tool}: {replace:?}");
+                if state == "not_ran" {
+                    assert_eq!(v.coverage.untested, vec![path.to_owned()], "{tool}");
+                }
+            }
+        }
     }
 
     /// A test that starts a process in its own session holding stdout open
@@ -1353,7 +1631,7 @@ print(
         ignore = "drops to nobody, so needs root"
     )]
     fn a_process_holding_the_output_open_cannot_outlast_the_limit() {
-        use super::{Ending, run_sandboxed};
+        use super::Ending;
         use std::time::{Duration, Instant};
         let _one = one_sandbox_at_a_time();
         let repo = sandbox_repo();
@@ -1367,12 +1645,12 @@ print(
         ];
         for (script, ending) in cases {
             let started = Instant::now();
-            let run = run_sandboxed(repo.path(), "sh", &["-c", script], limit).unwrap();
+            let (run, output) = run_sandboxed(repo.path(), "sh", &["-c", script], limit);
             let took = started.elapsed();
             // Under unprivileged-verify only the process group is killed:
             // end the holder here. As root the cleanup already killed it.
             if cfg!(feature = "unprivileged-verify")
-                && let Ok(pid) = String::from_utf8_lossy(&run.output).trim().parse::<i32>()
+                && let Ok(pid) = String::from_utf8_lossy(&output).trim().parse::<i32>()
             {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
