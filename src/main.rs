@@ -1,27 +1,9 @@
 //! traceway-sre-agent: watch a Traceway server for notifications and open
 //! fix pull requests with Claude Code or Codex.
 
-mod agent;
-mod check;
-mod config;
-mod daemon;
-mod exec;
-mod forge;
-mod git;
-mod incident;
-mod job;
-mod observe;
-mod redact;
-mod report;
-mod service;
-mod shim;
-mod state;
-mod supervisor;
-mod task;
-mod telemetry;
-mod traceway;
-mod transcript;
-mod update;
+use traceway_sre_agent::{
+    check, config, daemon, service, shim, supervisor, task, telemetry, update,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
