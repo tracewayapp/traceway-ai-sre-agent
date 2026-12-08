@@ -8,9 +8,11 @@
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 
 use crate::agent::AgentReport;
-use crate::config::SourceKind;
+use crate::config::{EvidenceMode, SourceKind};
 use crate::exec::head;
 use crate::forge::title_marker;
+use crate::redact::Scrubber;
+use crate::state::Firing;
 use crate::traceway::models::{ExceptionGroup, Occurrence, PageDetail, RelatedEntity, TrendPoint};
 use crate::traceway::sources::Notification;
 
@@ -72,6 +74,8 @@ pub struct RunDetails {
     pub attempt: u32,
     /// What happens to the on-call page, in words.
     pub ack_note: String,
+    /// What redaction hid, in words, such as "6 IP addresses".
+    pub redacted: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -86,6 +90,74 @@ pub struct ReportInput<'a> {
     pub evidence: &'a [Evidence],
     pub diff_stat: &'a str,
     pub limit: usize,
+    /// Every alert of the job, `notification` among them.
+    pub alerts: &'a [Notification],
+    /// The incident a pull request fixes, when it is one the agent already
+    /// reported.
+    pub incident: Option<&'a str>,
+    pub evidence_mode: EvidenceMode,
+    /// Where the evidence files were kept on this machine, for `Summary`.
+    pub evidence_kept_at: &'a str,
+}
+
+/// Redact everything in a report's inputs that came from production or from
+/// the coding tool: the tool's fields, the evidence, the alerts and what
+/// Traceway recorded. Text the daemon writes itself is left as it is.
+pub fn scrub_inputs(
+    scrubber: &mut Scrubber,
+    report: &mut AgentReport,
+    evidence: &mut [Evidence],
+    alerts: &mut [Notification],
+    facts: &mut Facts,
+) {
+    for field in [
+        &mut report.title,
+        &mut report.impact,
+        &mut report.root_cause,
+        &mut report.reasoning,
+        &mut report.fix_summary,
+        &mut report.verification,
+        &mut report.why_not_fixed,
+        &mut report.next_steps,
+        &mut report.update,
+    ] {
+        *field = scrubber.scrub(field);
+    }
+    for item in &mut report.evidence {
+        item.caption = scrubber.scrub(&item.caption);
+    }
+    for item in evidence.iter_mut() {
+        match item {
+            Evidence::Text {
+                caption, content, ..
+            } => {
+                *caption = scrubber.scrub(caption);
+                *content = scrubber.scrub(content);
+            }
+            Evidence::Image { caption, .. } => *caption = scrubber.scrub(caption),
+        }
+    }
+    for n in alerts.iter_mut() {
+        n.subject = scrubber.scrub(&n.subject);
+        n.rule_name = scrubber.scrub(&n.rule_name);
+        n.body = scrubber.scrub(&n.body);
+    }
+    if let Some(group) = &mut facts.group {
+        group.stack_trace = scrubber.scrub(&group.stack_trace);
+    }
+    if let Some(occ) = &mut facts.last_occurrence {
+        occ.stack_trace = scrubber.scrub(&occ.stack_trace);
+    }
+    if let Some(rel) = &mut facts.related {
+        rel.name = scrubber.scrub(&rel.name);
+    }
+    if let Some(page) = &mut facts.page {
+        page.page.subject = scrubber.scrub(&page.page.subject);
+        page.page.body = scrubber.scrub(&page.page.body);
+    }
+    for note in facts.notes.iter_mut() {
+        *note = scrubber.scrub(note);
+    }
 }
 
 // ---------- small text helpers ----------
@@ -550,6 +622,14 @@ fn timeline(input: &ReportInput) -> String {
 /// trend and the stack trace. None of it was written by the coding tool.
 fn detection(input: &ReportInput) -> String {
     let mut out = detection_table(input);
+    if input.alerts.len() > 1 {
+        out.push_str(&format!(
+            "\n**Alerts in this incident**\n\n{} alerts fired close together and were \
+             investigated as one incident.\n\n",
+            input.alerts.len()
+        ));
+        out.push_str(&alerts_table(input.alerts));
+    }
     out.push_str("\n**Timeline**\n\n");
     out.push_str(&timeline(input));
     if let Some(chart) = trend_chart(&input.facts.trend, input.facts.trend_is_sample) {
@@ -569,6 +649,32 @@ fn detection(input: &ReportInput) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// One row per alert: when it fired, the rule, and the subject.
+fn alerts_table(alerts: &[Notification]) -> String {
+    let mut sorted: Vec<&Notification> = alerts.iter().collect();
+    sorted.sort_by_key(|n| n.created_at);
+    let mut out = String::from("| Fired (UTC) | Alert rule | Subject |\n|---|---|---|\n");
+    for n in sorted.iter().take(20) {
+        let at = n
+            .created_at
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let rule = if n.rule_name.is_empty() {
+            match &n.issue_hash {
+                Some(hash) => format!("issue `{hash}`"),
+                None => "n/a".into(),
+            }
+        } else {
+            code_cell(&n.rule_name)
+        };
+        out.push_str(&format!("| {at} | {rule} | {} |\n", code_cell(&n.subject)));
+    }
+    if sorted.len() > 20 {
+        out.push_str(&format!("\nAnd {} more.\n", sorted.len() - 20));
+    }
+    out
 }
 
 fn stack_trace(input: &ReportInput) -> Option<String> {
@@ -593,7 +699,10 @@ fn stack_trace(input: &ReportInput) -> Option<String> {
 }
 
 fn run_table(input: &ReportInput) -> String {
-    let run = input.run;
+    run_rows(input.run, input.report)
+}
+
+fn run_rows(run: &RunDetails, report: &AgentReport) -> String {
     let mut rows: Vec<(&str, String)> = vec![
         (
             "Coding tool",
@@ -636,15 +745,22 @@ fn run_table(input: &ReportInput) -> String {
     if run.attempt > 1 {
         rows.push(("Attempt", run.attempt.to_string()));
     }
-    if !input.report.confidence.trim().is_empty() {
+    if !report.confidence.trim().is_empty() {
         rows.push((
             "Agent confidence in the root cause",
-            one_line(&input.report.confidence, 12),
+            one_line(&report.confidence, 12),
         ));
     }
     if !run.ack_note.is_empty() {
         rows.push(("On-call page", run.ack_note.clone()));
     }
+    rows.push((
+        "Redacted",
+        match &run.redacted {
+            Some(what) => format!("{what}, before publishing"),
+            None => "nothing needed hiding".into(),
+        },
+    ));
     let mut out = String::from("| | |\n|---|---|\n");
     for (name, value) in rows {
         out.push_str(&format!("| **{name}** | {value} |\n"));
@@ -653,6 +769,55 @@ fn run_table(input: &ReportInput) -> String {
         out.push_str(&format!("\n- {note}"));
     }
     out
+}
+
+/// The evidence as a list, without the files' contents. Production data
+/// stays on this machine, and the Traceway links lead to the rest.
+fn evidence_summary(evidence: &[Evidence], kept_at: &str) -> String {
+    let mut out = String::new();
+    for item in evidence {
+        let (caption, name, url) = match item {
+            Evidence::Text { caption, name, .. } => (caption, name, None),
+            Evidence::Image { caption, name, url } => (caption, name, url.as_deref()),
+        };
+        let name = one_line(name, 80).replace('`', "'");
+        let caption = one_line(caption, 200);
+        let line = if caption.is_empty() {
+            format!("- `{name}`")
+        } else {
+            format!("- {} (`{name}`)", html_escape(&caption))
+        };
+        out.push_str(&line);
+        if let Some(url) = url.filter(|u| link_ok(u)) {
+            out.push_str(&format!(
+                "\n\n  <img src=\"{url}\" alt=\"{}\" width=\"800\">",
+                html_escape(&name)
+            ));
+        }
+        out.push('\n');
+    }
+    if !kept_at.is_empty() {
+        out.push_str(&format!(
+            "\nThe files hold production data, so they are not published. They are kept on the \
+             machine that runs the agent, in `{}`.",
+            one_line(kept_at, 200).replace('`', "'")
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+/// How a pull request names the issue it fixes, so the host closes the
+/// issue when the pull request is merged: `owner/repo#12`.
+fn closing_reference(url: &str) -> String {
+    let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
+    match parts.as_slice() {
+        [number, "issues", repo, owner]
+            if number.bytes().all(|b| b.is_ascii_digit()) && !number.is_empty() =>
+        {
+            format!("Fixes {owner}/{repo}#{number}")
+        }
+        _ => format!("[the incident]({url})"),
+    }
 }
 
 fn evidence_block(item: &Evidence) -> String {
@@ -774,6 +939,12 @@ pub fn render(input: &ReportInput) -> String {
     if !run.ack_note.is_empty() {
         head_part.push_str(&format!(" On-call page: {}.", run.ack_note));
     }
+    if let Some(url) = input.incident.filter(|u| link_ok(u)) {
+        head_part.push_str(&format!(
+            " This fixes an incident the agent reported earlier: {}.",
+            closing_reference(url)
+        ));
+    }
     head_part.push_str("\n\n");
 
     // The three sections every reader gets, in the order they ask: how bad
@@ -888,7 +1059,21 @@ pub fn render(input: &ReportInput) -> String {
 
     // Evidence fills whatever room is left under the host's size limit.
     let mut evidence_part = String::new();
-    if !input.evidence.is_empty() {
+    if !input.evidence.is_empty() && input.evidence_mode == EvidenceMode::Summary {
+        evidence_part.push_str(&details(
+            &format!(
+                "Evidence: {} {} captured during the investigation",
+                input.evidence.len(),
+                if input.evidence.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            ),
+            &evidence_summary(input.evidence, input.evidence_kept_at),
+        ));
+        evidence_part.push_str("\n\n");
+    } else if !input.evidence.is_empty() {
         const INTRO: &str = "Captured by the coding tool during the investigation. Expand an \
                              entry to see the exact command and output.\n\n";
         let mut blocks = String::new();
@@ -939,6 +1124,145 @@ pub fn render(input: &ReportInput) -> String {
         );
     }
     body
+}
+
+// ---------- comments on an incident ----------
+
+/// What a comment on an existing incident is made of. The alerts and the
+/// report must already be redacted.
+pub struct CommentInput<'a> {
+    pub alerts: &'a [Notification],
+    pub report: &'a AgentReport,
+    pub run: &'a RunDetails,
+    pub facts: &'a Facts,
+    pub server_url: &'a str,
+    /// Pull requests just opened for the incident. Empty when the alerts
+    /// were only tied to it.
+    pub pull_requests: &'a [String],
+    pub limit: usize,
+}
+
+/// The comment the agent leaves on an incident after a job tied new alerts
+/// to it: what fired, the coding tool's update, and how it got there.
+pub fn render_incident_comment(input: &CommentInput) -> String {
+    let count = input.alerts.len();
+    let alerts = if count == 1 {
+        "1 new alert".to_string()
+    } else {
+        format!("{count} new alerts")
+    };
+    let mut out = if input.pull_requests.is_empty() {
+        format!(
+            "> The Traceway SRE agent investigated {alerts} and found {} this incident. {} did \
+             the investigation with nobody watching.\n\n",
+            if count == 1 { "it is" } else { "they are" },
+            input.run.tool_label
+        )
+    } else {
+        let links: Vec<String> = input
+            .pull_requests
+            .iter()
+            .filter(|u| link_ok(u))
+            .cloned()
+            .collect();
+        format!(
+            "> The Traceway SRE agent investigated {alerts} for this incident and proposes a fix: \
+             {}. Review it before merging.\n\n",
+            links.join(", ")
+        )
+    };
+    out.push_str(&alerts_table(input.alerts));
+    out.push('\n');
+    let update = if input.report.update.trim().is_empty() {
+        &input.report.impact
+    } else {
+        &input.report.update
+    };
+    out.push_str(&field(update));
+    out.push_str("\n\n");
+    if !input.report.reasoning.trim().is_empty() {
+        out.push_str(&details(
+            "Reasoning: what was checked and what was ruled out",
+            &field(&input.report.reasoning),
+        ));
+        out.push_str("\n\n");
+    }
+    let mut run = format!(
+        "Run details: {}, {}",
+        input.run.tool_label,
+        fmt_duration(input.run.finished_at - input.run.started_at)
+    );
+    if let Some(cost) = input.run.cost_usd {
+        run.push_str(&format!(", ${cost:.2}"));
+    }
+    out.push_str(&details(&run, run_rows(input.run, input.report).trim_end()));
+    out.push_str("\n\n");
+    if let Some(n) = input.alerts.first() {
+        let links = links(n, input.facts, input.server_url);
+        if !links.items.is_empty() {
+            let items: Vec<String> = links
+                .items
+                .iter()
+                .map(|(label, url)| format!("[{label}]({url})"))
+                .collect();
+            out.push_str(&format!("{}\n\n", items.join(" · ")));
+        }
+    }
+    let mut keys: Vec<&str> = Vec::new();
+    for n in input.alerts {
+        if !keys.contains(&n.key.as_str()) {
+            keys.push(&n.key);
+        }
+    }
+    out.push_str(&format!(
+        "<!-- traceway-sre-agent keys={} -->\n",
+        keys.join(",")
+    ));
+    if out.len() > input.limit {
+        let room = input.limit.saturating_sub(200);
+        return format!(
+            "{}\n\n[... the comment was cut to fit the size limit ...]\n",
+            close_open_blocks(head(&out, room))
+        );
+    }
+    out
+}
+
+/// The comment that reports alerts added to an open incident without a
+/// run of the coding tool.
+pub fn render_digest_comment(
+    firings: &[Firing],
+    scrubber: &mut Scrubber,
+    refire_hours: u64,
+) -> String {
+    let mut sorted: Vec<&Firing> = firings.iter().collect();
+    sorted.sort_by_key(|f| f.at);
+    let count = sorted.len();
+    let since = sorted.first().map(|f| fmt_time(f.at)).unwrap_or_default();
+    let mut out = format!(
+        "> {} for this incident since {since}. The Traceway SRE agent added {} here without \
+         investigating again: the incident is open, and it had alerted less than {refire_hours} \
+         hours before.\n\n",
+        if count == 1 {
+            "1 more alert fired".to_string()
+        } else {
+            format!("{count} more alerts fired")
+        },
+        if count == 1 { "it" } else { "them" },
+    );
+    out.push_str("| Fired (UTC) | Alert rule | Subject |\n|---|---|---|\n");
+    for f in sorted.iter().take(20) {
+        out.push_str(&format!(
+            "| {} | {} | {} |\n",
+            f.at.format("%Y-%m-%d %H:%M:%S"),
+            code_cell(&scrubber.scrub(&f.rule_name)),
+            code_cell(&scrubber.scrub(&f.subject))
+        ));
+    }
+    if count > 20 {
+        out.push_str(&format!("\nAnd {} more.\n", count - 20));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1044,6 +1368,7 @@ mod tests {
             turns: Some(31),
             attempt: 1,
             ack_note: "acknowledged after this pull request was opened".into(),
+            redacted: Some("2 IP addresses".into()),
             notes: vec![],
         };
         (n, facts, report, run)
@@ -1075,6 +1400,10 @@ mod tests {
             evidence: &evidence,
             diff_stat: " repair.go | 2 +-\n 1 file changed",
             limit: 60_000,
+            alerts: std::slice::from_ref(&n),
+            incident: None,
+            evidence_mode: EvidenceMode::Inline,
+            evidence_kept_at: "",
         });
 
         // The reader gets the impact, then the cause, then the fix. What
@@ -1168,6 +1497,10 @@ mod tests {
                 evidence: &[],
                 diff_stat: "",
                 limit: 60_000,
+                alerts: std::slice::from_ref(&n),
+                incident: None,
+                evidence_mode: EvidenceMode::Inline,
+                evidence_kept_at: "",
             })
         };
         let body = issue(&report);
@@ -1215,6 +1548,10 @@ mod tests {
             evidence: &[],
             diff_stat: "",
             limit: 60_000,
+            alerts: std::slice::from_ref(&n),
+            incident: None,
+            evidence_mode: EvidenceMode::Inline,
+            evidence_kept_at: "",
         });
         // No empty headings, and the detection facts are not folded away.
         assert!(!body.contains("## What went wrong"));
@@ -1267,6 +1604,10 @@ mod tests {
             evidence: &evidence,
             diff_stat: "",
             limit: 30_000,
+            alerts: std::slice::from_ref(&n),
+            incident: None,
+            evidence_mode: EvidenceMode::Inline,
+            evidence_kept_at: "",
         });
         assert!(body.len() <= 30_000);
         assert!(body.contains("item 0"));
@@ -1300,6 +1641,10 @@ mod tests {
                 evidence,
                 diff_stat: "",
                 limit,
+                alerts: std::slice::from_ref(&n),
+                incident: None,
+                evidence_mode: EvidenceMode::Inline,
+                evidence_kept_at: "",
             })
         };
         // Room for the first file and a little more, but not for the list
@@ -1332,6 +1677,10 @@ mod tests {
             evidence: &[],
             diff_stat: "",
             limit: 60_000,
+            alerts: std::slice::from_ref(&n),
+            incident: None,
+            evidence_mode: EvidenceMode::Inline,
+            evidence_kept_at: "",
         });
         let section = |from: &str, to: &str| {
             let start = body.find(from).unwrap();
@@ -1370,6 +1719,10 @@ mod tests {
             evidence: &[],
             diff_stat: "",
             limit,
+            alerts: std::slice::from_ref(&n),
+            incident: None,
+            evidence_mode: EvidenceMode::Inline,
+            evidence_kept_at: "",
         });
         assert!(body.len() <= limit);
         let (cut, footer) = body
@@ -1384,6 +1737,176 @@ mod tests {
         );
         assert!(footer.contains("<summary>Run details"));
         assert!(footer.contains("<!-- traceway-sre-agent key=927eb0316311e138 -->"));
+    }
+
+    #[test]
+    fn evidence_is_listed_and_kept_off_the_page_by_default() {
+        let (n, facts, report, run) = sample();
+        let evidence = vec![
+            Evidence::Text {
+                caption: "Rows of the burst <b>".into(),
+                name: "01-rows.json".into(),
+                content: "SECRET-ROW-DATA".into(),
+            },
+            Evidence::Image {
+                caption: "Broken page".into(),
+                name: "shot.png".into(),
+                url: Some("https://github.com/o/r/blob/a/k/shot.png?raw=true".into()),
+            },
+        ];
+        let body = render(&ReportInput {
+            kind: Kind::Issue,
+            notification: &n,
+            project_name: "P",
+            server_url: "https://t",
+            facts: &facts,
+            report: &report,
+            run: &run,
+            evidence: &evidence,
+            diff_stat: "",
+            limit: 60_000,
+            alerts: std::slice::from_ref(&n),
+            incident: None,
+            evidence_mode: EvidenceMode::Summary,
+            evidence_kept_at: "/var/log/sre/job-1-evidence",
+        });
+        assert!(!body.contains("SECRET-ROW-DATA"));
+        assert!(
+            body.contains("<summary>Evidence: 2 files captured during the investigation</summary>")
+        );
+        assert!(body.contains("- Rows of the burst &lt;b&gt; (`01-rows.json`)"));
+        assert!(body.contains("<img src=\"https://github.com/o/r/blob/a/k/shot.png?raw=true\""));
+        assert!(body.contains("in `/var/log/sre/job-1-evidence`"));
+        assert!(body.contains("| **Redacted** | 2 IP addresses, before publishing |"));
+    }
+
+    #[test]
+    fn a_group_lists_its_alerts_and_a_fix_names_its_incident() {
+        let (n, facts, report, run) = sample();
+        let mut second = n.clone();
+        second.uid = "alert:1".into();
+        second.key = "rule-9".into();
+        second.rule_name = "Slow | uploads".into();
+        second.subject = "p95 is 2.1 s".into();
+        second.created_at = "2026-11-25T21:55:00Z".parse().ok();
+        let alerts = vec![n.clone(), second];
+        let body = render(&ReportInput {
+            kind: Kind::PullRequest,
+            notification: &n,
+            project_name: "P",
+            server_url: "https://t",
+            facts: &facts,
+            report: &report,
+            run: &run,
+            evidence: &[],
+            diff_stat: "",
+            limit: 60_000,
+            alerts: &alerts,
+            incident: Some("https://github.com/acme/demo/issues/39"),
+            evidence_mode: EvidenceMode::Summary,
+            evidence_kept_at: "",
+        });
+        assert!(
+            body.contains("This fixes an incident the agent reported earlier: Fixes acme/demo#39.")
+        );
+        assert!(body.contains("**Alerts in this incident**\n\n2 alerts fired close together"));
+        // In firing order, untrusted text in code spans.
+        let table = body
+            .split("| Fired (UTC) | Alert rule | Subject |")
+            .nth(1)
+            .unwrap();
+        let first = table.find("`Slow \\| uploads`").unwrap();
+        let later = table.find("`New \\| errors 'prod'`").unwrap();
+        assert!(first < later, "{table}");
+        assert!(table.contains("`p95 is 2.1 s`"));
+
+        assert_eq!(
+            closing_reference("https://github.com/acme/demo/issues/39/"),
+            "Fixes acme/demo#39"
+        );
+        assert_eq!(
+            closing_reference("https://github.com/acme/demo/pull/3"),
+            "[the incident](https://github.com/acme/demo/pull/3)"
+        );
+    }
+
+    #[test]
+    fn comments_on_an_incident() {
+        let (n, facts, mut report, run) = sample();
+        report.update = "Fired again, same burst, smaller.".into();
+        let mut again = n.clone();
+        again.uid = "page:43".into();
+        let comment = render_incident_comment(&CommentInput {
+            alerts: &[n.clone(), again],
+            report: &report,
+            run: &run,
+            facts: &facts,
+            server_url: "https://cloud.tracewayapp.com",
+            pull_requests: &[],
+            limit: 60_000,
+        });
+        assert!(comment.starts_with(
+            "> The Traceway SRE agent investigated 2 new alerts and found they are this incident."
+        ));
+        assert!(comment.contains("Fired again, same burst, smaller."));
+        assert!(comment.contains("<summary>Reasoning"));
+        assert!(comment.contains("<summary>Run details: Claude Code, 12m 3s, $1.23</summary>"));
+        assert!(comment.contains("[Issue in Traceway](https://cloud.tracewayapp.com/issues/"));
+        assert!(comment.contains("<!-- traceway-sre-agent keys=927eb0316311e138 -->"));
+        assert_eq!(
+            comment.matches("<details").count(),
+            comment.matches("</details>").count()
+        );
+
+        let with_fix = render_incident_comment(&CommentInput {
+            alerts: std::slice::from_ref(&n),
+            report: &report,
+            run: &run,
+            facts: &facts,
+            server_url: "https://t",
+            pull_requests: &["https://github.com/acme/demo/pull/7".into()],
+            limit: 60_000,
+        });
+        assert!(with_fix.contains("proposes a fix: https://github.com/acme/demo/pull/7"));
+
+        let small = render_incident_comment(&CommentInput {
+            alerts: std::slice::from_ref(&n),
+            report: &AgentReport {
+                update: "x".repeat(20_000),
+                ..report.clone()
+            },
+            run: &run,
+            facts: &facts,
+            server_url: "https://t",
+            pull_requests: &[],
+            limit: 5_000,
+        });
+        assert!(small.len() <= 5_000);
+        assert!(small.contains("the comment was cut"));
+    }
+
+    #[test]
+    fn a_digest_lists_the_repeats() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let firings: Vec<Firing> = (0..23)
+            .map(|i| Firing {
+                at: at("2026-12-03T00:00:00Z") + Duration::minutes(i),
+                uid: format!("alert:{i}"),
+                rule_name: "Insert failures".into(),
+                subject: format!("value {i}"),
+            })
+            .collect();
+        let mut scrubber = Scrubber::new(&crate::redact::RedactConfig::default(), &[]).unwrap();
+        let one = render_digest_comment(&firings[..1], &mut scrubber, 24);
+        assert!(one.starts_with(
+            "> 1 more alert fired for this incident since 2026-12-03 00:00:00 UTC. The Traceway \
+             SRE agent added it here"
+        ));
+        assert!(one.contains("less than 24 hours before"));
+        assert!(one.contains("| 2026-12-03 00:00:00 | `Insert failures` | `value 0` |"));
+        let many = render_digest_comment(&firings, &mut scrubber, 24);
+        assert!(many.contains("23 more alerts fired"));
+        assert!(many.contains("And 3 more."));
     }
 
     #[test]

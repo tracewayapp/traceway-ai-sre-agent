@@ -50,14 +50,19 @@ The agent repeats one loop:
 
 1. **Poll.** Every 30 seconds it asks Traceway for new on-call pages and for alert notifications
    sent to a channel. See [What the agent reacts to](#what-the-agent-reacts-to).
-2. **Investigate.** The coding tool reads the stack traces, logs and traces in Traceway until
-   it knows the root cause.
-3. **Fix.** It changes the code in a fresh git worktree, so your own checkout is never touched, and
+2. **Group.** Alerts that fire within two minutes of each other are investigated together, by one
+   run of the coding tool. An alert that belongs to an incident the agent already reported, and that
+   alerted recently, is added to it with no run at all. See [Incidents](#incidents).
+3. **Investigate.** The coding tool first checks the incidents the agent already reported. If the
+   alert is one of them, the agent comments on that incident and opens nothing new. Otherwise it
+   reads the stack traces, logs and traces in Traceway until it knows the root cause.
+4. **Fix.** It changes the code in a fresh git worktree, so your own checkout is never touched, and
    runs your tests to prove the fix.
-4. **Commit.** The agent commits, pushes a branch and opens a pull request. It reads top down:
+5. **Commit.** The agent commits, pushes a branch and opens a pull request. It reads top down:
    the impact (what broke, who it hit and how), a quick rundown of the cause, then the fix. The
-   reasoning, what Traceway recorded and the evidence are folded below.
-5. **Acknowledge.** If the alert opened an on-call page, it acknowledges the page. Then it removes
+   reasoning, what Traceway recorded and the evidence are folded below. User data is redacted
+   first. See [What gets published](#what-gets-published).
+6. **Acknowledge.** If the alert opened an on-call page, it acknowledges the page. Then it removes
    the worktree and goes back to polling.
 
 Not every problem can be fixed in code. When the cause is somewhere else, such as infrastructure or
@@ -79,13 +84,67 @@ never get any work.
 
 By default it reacts to every rule type: new errors and regressions, which point at one issue with
 a stack trace, and latency, Apdex, metric and every other alert, which it investigates from the
-rule and its telemetry. A rule that keeps firing starts at most one job per day. To narrow it, list
-the rule types in `rule_types`, for example `[new_error, error_regression]` for only the alerts
-that point at one issue. The filter applies to both sources.
+rule and its telemetry. A rule that keeps firing is added to its incident instead of starting new
+work. To narrow it, list the rule types in `rule_types`, for example
+`[new_error, error_regression]` for only the alerts that point at one issue. The filter applies to
+both sources.
 
 `alert_history` looks back 60 minutes on every poll (`alert_history_lookback_minutes`). An alert
 sent while the agent was stopped for longer than that is not picked up. Run it by hand with
 `traceway-sre-agent trigger --project <project> --issue <hash>`.
+
+## Incidents
+
+One problem in production often trips several alert rules at once, and keeps tripping them for days.
+The agent reports each problem once. It calls that one problem, with everything it published about
+it, an incident: an issue, or the pull request of a fix. An incident stays open until its issue is
+closed or its pull request is merged.
+
+- **Alerts that fire together are one job.** Alerts of a project that fire within
+  `group_window_seconds` (120) of each other wait for each other and are investigated together. A
+  burst that trips a latency rule, a rejection rule and a database rule in one minute becomes one
+  investigation and one report, not three reports with three sets of numbers. If the coding tool
+  finds that one of the alerts has a different cause, that alert is investigated again on its own.
+- **A repeat is added without a run.** An alert for a rule or an error of an open incident, within
+  `refire_window_hours` (24) of the incident's last alert, is added to it straight away. The agent
+  lists these repeats in one comment on the incident at most every `comment_interval_hours` (6).
+- **Everything else is checked against the known incidents.** Before it investigates, the coding
+  tool is shown every open incident and those closed in the last 30 days, with their keys and a
+  summary of their cause. When the alert is one of them, the agent comments there with what is new,
+  instead of opening another issue. When it can fix one, the pull request names the incident it
+  fixes, and the incident gets a comment linking to it.
+
+How you close an issue tells the agent what to do next time:
+
+| You close the issue as | The next alert of the same problem |
+|---|---|
+| **Not planned** | Is added to it silently for a day. After that, the coding tool checks it, and comments on the closed issue unless the cause is different. Use it to say "this alert is noise". |
+| **Completed**, or the fix is merged | Is investigated again, as a new incident that names the old one. The fix did not hold, which is news. |
+
+The agent keeps its incidents in its state file. It also finds the issues and pull requests it
+opened by their `traceway-sre` label and the `[traceway <key>]` marker in their title, so issues from
+an older release, or from before a lost state file, are still found.
+
+## What gets published
+
+Pull requests, issues and comments are built from production data: stack traces, alert subjects, and
+what the coding tool read in Traceway. Before anything is published, the agent redacts it:
+
+- **Always hidden:** tokens, keys, passwords and cookies; email addresses; public IP addresses; user
+  agents; user ids and names in fields such as `user_id` or `enduser.id`; card numbers; and the values
+  in URL query strings. Each value gets a placeholder such as `[ip-1]`, the same one everywhere in a
+  body, so "the same client again" still reads. Private addresses are your own infrastructure and are
+  kept, unless you set `redact.private_ips`.
+- **Your additions:** `redact.extra_keys` hides more fields, `redact.extra_patterns` more patterns,
+  and `redact.allow` keeps values that must stay readable.
+- **Evidence stays on your machine.** The files the coding tool saved (query output, logs, test
+  runs) are listed with what each one proves, and kept next to the job logs. Set
+  `forge.evidence: inline` to paste them into the body instead, redacted like the rest.
+- **Nothing is published with a secret in it.** If a body still holds a private key, a JWT or an
+  access token after redaction, the agent publishes nothing, saves the body next to the job logs,
+  and leaves the page open for a person.
+
+The run details of every report say what was hidden, for example "6 IP addresses, 3 user agents".
 
 ## Install
 

@@ -8,13 +8,16 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tracing::warn;
 
+use chrono::{DateTime, Utc};
+
 use super::{
-    Existing, ExistingKind, Forge, IssueRequest, PrRequest, UploadedAsset, branch_matches,
-    title_marker,
+    Existing, ExistingKind, Forge, IssueRequest, PrRequest, UploadedAsset, WorkItem,
+    branch_is_exact, branch_matches, title_marker, title_matches,
 };
 use crate::config::ForgeConfig;
 use crate::exec::Cmd;
 use crate::git;
+use crate::state::IncidentStatus;
 
 pub struct GithubGh {
     bin: String,
@@ -49,6 +52,44 @@ struct IssueItem {
     url: String,
     #[serde(default)]
     title: String,
+}
+
+/// An issue or pull request as `gh ... view` and `gh ... list` print it.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ItemView {
+    url: String,
+    title: String,
+    state: String,
+    state_reason: String,
+    merged_at: Option<DateTime<Utc>>,
+    created_at: Option<DateTime<Utc>>,
+    closed_at: Option<DateTime<Utc>>,
+    body: String,
+}
+
+impl ItemView {
+    fn status(&self, kind: ExistingKind) -> IncidentStatus {
+        match (kind, self.state.to_ascii_uppercase().as_str()) {
+            // A listing that leaves the state out (or a host that does not
+            // know it) counts as open, so the item is never ignored.
+            (_, "" | "OPEN") => IncidentStatus::Open,
+            (ExistingKind::PullRequest, "MERGED") => IncidentStatus::Merged,
+            (ExistingKind::PullRequest, _) if self.merged_at.is_some() => IncidentStatus::Merged,
+            (ExistingKind::PullRequest, _) => IncidentStatus::Closed,
+            (ExistingKind::Issue, _) => match self.state_reason.to_ascii_uppercase().as_str() {
+                "COMPLETED" => IncidentStatus::Completed,
+                "NOT_PLANNED" => IncidentStatus::NotPlanned,
+                "DUPLICATE" => IncidentStatus::Duplicate,
+                _ => IncidentStatus::Closed,
+            },
+        }
+    }
+}
+
+/// Is this link a pull request? Anything else is treated as an issue.
+fn is_pull_request(url: &str) -> bool {
+    url.contains("/pull/")
 }
 
 impl GithubGh {
@@ -218,8 +259,6 @@ impl Forge for GithubGh {
         key: &str,
         branch_prefix: &str,
     ) -> Result<Option<Existing>> {
-        let marker = title_marker(key);
-
         let out = self
             .gh(repo)
             .args([
@@ -237,11 +276,13 @@ impl Forge for GithubGh {
         let prs: Vec<PrItem> =
             serde_json::from_str(out.stdout.trim()).context("unexpected JSON from `gh pr list`")?;
         if let Some(pr) = prs.iter().find(|pr| {
-            branch_matches(&pr.head_ref_name, branch_prefix, key) || pr.title.contains(&marker)
+            branch_matches(&pr.head_ref_name, branch_prefix, key) || title_matches(&pr.title, key)
         }) {
             return Ok(Some(Existing {
                 kind: ExistingKind::PullRequest,
                 url: pr.url.clone(),
+                exact: branch_is_exact(&pr.head_ref_name, branch_prefix, key)
+                    || pr.title.contains(&title_marker(key)),
             }));
         }
 
@@ -266,10 +307,11 @@ impl Forge for GithubGh {
             .context("unexpected JSON from `gh issue list`")?;
         Ok(issues
             .iter()
-            .find(|issue| issue.title.contains(&marker))
+            .find(|issue| title_matches(&issue.title, key))
             .map(|issue| Existing {
                 kind: ExistingKind::Issue,
                 url: issue.url.clone(),
+                exact: issue.title.contains(&title_marker(key)),
             }))
     }
 
@@ -308,6 +350,92 @@ impl Forge for GithubGh {
         ];
         self.create(repo, args, &request.labels, &request.body, "issue")
             .await
+    }
+
+    async fn item_state(&self, repo: &Path, url: &str) -> Result<IncidentStatus> {
+        let (kind, args) = if is_pull_request(url) {
+            (
+                ExistingKind::PullRequest,
+                ["pr", "view", url, "--json", "url,state,mergedAt"],
+            )
+        } else {
+            (
+                ExistingKind::Issue,
+                ["issue", "view", url, "--json", "url,state,stateReason"],
+            )
+        };
+        let out = self.gh(repo).args(args).run_ok().await?;
+        let view: ItemView = serde_json::from_str(out.stdout.trim())
+            .with_context(|| format!("unexpected JSON from `gh {} view`", args[0]))?;
+        Ok(view.status(kind))
+    }
+
+    async fn comment(&self, repo: &Path, url: &str, body: &str) -> Result<()> {
+        let what = if is_pull_request(url) { "pr" } else { "issue" };
+        self.gh(repo)
+            .args([what, "comment", url, "--body-file", "-"])
+            .stdin(body)
+            .run_ok()
+            .await?;
+        Ok(())
+    }
+
+    async fn list_agent_work(
+        &self,
+        repo: &Path,
+        labels: &[String],
+        limit: usize,
+    ) -> Result<Vec<WorkItem>> {
+        let limit = limit.clamp(1, 200).to_string();
+        // Without a label, the agent's title marker finds its work.
+        let filter: Vec<String> = match labels.first() {
+            Some(label) => vec!["--label".into(), label.clone()],
+            None => vec!["--search".into(), "traceway in:title".into()],
+        };
+        let mut items = Vec::new();
+        for (kind, what, fields) in [
+            (
+                ExistingKind::Issue,
+                "issue",
+                "url,title,state,stateReason,createdAt,closedAt,body",
+            ),
+            (
+                ExistingKind::PullRequest,
+                "pr",
+                "url,title,state,mergedAt,createdAt,closedAt,body",
+            ),
+        ] {
+            let mut args: Vec<String> = vec![
+                what.into(),
+                "list".into(),
+                "--state".into(),
+                "all".into(),
+                "--limit".into(),
+                limit.clone(),
+                "--json".into(),
+                fields.into(),
+            ];
+            args.extend(filter.iter().cloned());
+            let out = self.gh(repo).args(&args).run_ok().await?;
+            let views: Vec<ItemView> = serde_json::from_str(out.stdout.trim())
+                .with_context(|| format!("unexpected JSON from `gh {what} list`"))?;
+            for view in views {
+                if view.url.is_empty() || !view.title.contains("[traceway ") {
+                    continue;
+                }
+                items.push(WorkItem {
+                    status: view.status(kind),
+                    url: view.url,
+                    kind,
+                    title: view.title,
+                    created_at: view.created_at,
+                    closed_at: view.closed_at.or(view.merged_at),
+                    body: view.body,
+                });
+            }
+        }
+        items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
+        Ok(items)
     }
 
     /// Commit the files to a dedicated branch through a throwaway worktree
@@ -394,6 +522,40 @@ mod tests {
             Some("https://github.com/o/r/pull/12")
         );
         assert_eq!(extract_url("nothing here"), None);
+    }
+
+    #[test]
+    fn reads_item_states() {
+        let view = |json: &str| serde_json::from_str::<ItemView>(json).unwrap();
+        let issue = ExistingKind::Issue;
+        let pr = ExistingKind::PullRequest;
+        assert_eq!(
+            view(r#"{"state":"OPEN"}"#).status(issue),
+            IncidentStatus::Open
+        );
+        assert_eq!(view("{}").status(pr), IncidentStatus::Open);
+        assert_eq!(
+            view(r#"{"state":"CLOSED","stateReason":"NOT_PLANNED"}"#).status(issue),
+            IncidentStatus::NotPlanned
+        );
+        assert_eq!(
+            view(r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#).status(issue),
+            IncidentStatus::Completed
+        );
+        assert_eq!(
+            view(r#"{"state":"CLOSED","stateReason":"DUPLICATE"}"#).status(issue),
+            IncidentStatus::Duplicate
+        );
+        assert_eq!(
+            view(r#"{"state":"MERGED"}"#).status(pr),
+            IncidentStatus::Merged
+        );
+        assert_eq!(
+            view(r#"{"state":"CLOSED"}"#).status(pr),
+            IncidentStatus::Closed
+        );
+        assert!(is_pull_request("https://github.com/o/r/pull/3"));
+        assert!(!is_pull_request("https://github.com/o/r/issues/3"));
     }
 
     #[test]

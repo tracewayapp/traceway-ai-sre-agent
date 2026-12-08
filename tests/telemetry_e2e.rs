@@ -1027,6 +1027,12 @@ fn a_codex_job_is_exported_with_its_conversation() {
 fn sigterm_in_the_middle_of_a_job_flushes_what_was_recorded() {
     let receiver = Receiver::start();
     let env = setup(&telemetry_section(&receiver.url(), TOKEN, ""), "");
+    // A long-running worker waits for alerts that fire close together
+    // before it starts a job. This test wants the job now.
+    let config = env.dir.join("config.yaml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("incidents:\n  group_window_seconds: 0\n");
+    fs::write(&config, text).unwrap();
     let mut child = env.spawn("stream_hang", &["run"]);
     // The tool has made two model calls and now hangs in the third.
     wait_until("the coding tool to hang", || {

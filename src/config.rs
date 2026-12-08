@@ -15,6 +15,12 @@ pub struct Config {
     pub projects: Vec<ProjectConfig>,
     #[serde(default)]
     pub runtime: RuntimeConfig,
+    /// How alerts are grouped into incidents and tied to the ones that exist.
+    #[serde(default)]
+    pub incidents: IncidentsConfig,
+    /// What is hidden before anything is published. See `redact`.
+    #[serde(default)]
+    pub redact: crate::redact::RedactConfig,
     /// Where the agent sends its own traces and logs. Off when absent.
     #[serde(default)]
     pub telemetry: Option<crate::telemetry::TelemetryConfig>,
@@ -201,6 +207,17 @@ pub enum EvidenceImages {
     Skip,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceMode {
+    /// List what was captured, one line each. The files themselves stay on
+    /// this machine, next to the job logs.
+    #[default]
+    Summary,
+    /// Paste each file into the body, after redaction.
+    Inline,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForgeConfig {
@@ -214,6 +231,8 @@ pub struct ForgeConfig {
     pub reviewers: Vec<String>,
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
+    #[serde(default)]
+    pub evidence: EvidenceMode,
     #[serde(default)]
     pub evidence_images: EvidenceImages,
     #[serde(default = "default_assets_branch")]
@@ -230,11 +249,75 @@ impl Default for ForgeConfig {
             labels: default_labels(),
             reviewers: Vec::new(),
             branch_prefix: default_branch_prefix(),
+            evidence: EvidenceMode::Summary,
             evidence_images: EvidenceImages::AssetsBranch,
             assets_branch: default_assets_branch(),
             binary: default_gh_bin(),
         }
     }
+}
+
+/// How alerts become incidents. See `incident`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentsConfig {
+    /// Alerts of one project that fire within this many seconds of each
+    /// other are investigated together, as one incident. The agent waits
+    /// this long after the last one before it starts.
+    #[serde(default = "default_group_window")]
+    pub group_window_seconds: u64,
+    /// The longest a group waits for more alerts before it starts anyway.
+    #[serde(default = "default_group_max_wait")]
+    pub group_max_wait_seconds: u64,
+    /// An alert for a key of an open incident, within this many hours of the
+    /// incident's last alert, is added to it without a run of the coding
+    /// tool. Later than that, the coding tool checks whether it still is the
+    /// same problem.
+    #[serde(default = "default_refire_window")]
+    pub refire_window_hours: u64,
+    /// Alerts added to an incident are reported in one comment at most this
+    /// often.
+    #[serde(default = "default_comment_interval")]
+    pub comment_interval_hours: u64,
+    /// The coding tool is shown open incidents, and those closed in the last
+    /// this many days.
+    #[serde(default = "default_history_days")]
+    pub history_days: u64,
+    /// At most this many of them, the most relevant first.
+    #[serde(default = "default_history_limit")]
+    pub history_limit: usize,
+}
+
+impl Default for IncidentsConfig {
+    fn default() -> Self {
+        IncidentsConfig {
+            group_window_seconds: default_group_window(),
+            group_max_wait_seconds: default_group_max_wait(),
+            refire_window_hours: default_refire_window(),
+            comment_interval_hours: default_comment_interval(),
+            history_days: default_history_days(),
+            history_limit: default_history_limit(),
+        }
+    }
+}
+
+fn default_group_window() -> u64 {
+    120
+}
+fn default_group_max_wait() -> u64 {
+    600
+}
+fn default_refire_window() -> u64 {
+    24
+}
+fn default_comment_interval() -> u64 {
+    6
+}
+fn default_history_days() -> u64 {
+    30
+}
+fn default_history_limit() -> usize {
+    50
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -519,6 +602,17 @@ impl Config {
         if let Some(telemetry) = &self.telemetry {
             telemetry.validate()?;
         }
+        if self.incidents.group_max_wait_seconds < self.incidents.group_window_seconds {
+            bail!(
+                "incidents.group_max_wait_seconds must be at least incidents.group_window_seconds"
+            );
+        }
+        if self.incidents.history_limit == 0 {
+            bail!("incidents.history_limit must be at least 1");
+        }
+        if let Err(err) = self.redact.validate() {
+            bail!("redact: {err}");
+        }
         Ok(())
     }
 }
@@ -690,6 +784,45 @@ runtime:
             "telemetry:\n  url: https://cloud.tracewayapp.com\n  token: ''\n",
             "telemetry:\n  url: https://cloud.tracewayapp.com\n",
             "telemetry:\n  url: https://t.example\n  token: abcdef0123456789\n  bogus: 1\n",
+        ] {
+            assert!(
+                Config::parse(&format!("{MINIMAL}{bad}"), Path::new("/tmp")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn incidents_and_redaction_have_defaults_and_are_validated() {
+        let cfg = Config::parse(MINIMAL, Path::new("/tmp")).unwrap();
+        assert_eq!(cfg.incidents.group_window_seconds, 120);
+        assert_eq!(cfg.incidents.group_max_wait_seconds, 600);
+        assert_eq!(cfg.incidents.refire_window_hours, 24);
+        assert_eq!(cfg.incidents.comment_interval_hours, 6);
+        assert_eq!(cfg.incidents.history_days, 30);
+        assert_eq!(cfg.incidents.history_limit, 50);
+        assert_eq!(cfg.forge.evidence, EvidenceMode::Summary);
+        assert!(!cfg.redact.private_ips);
+
+        let set = format!(
+            "{MINIMAL}incidents:\n  group_window_seconds: 60\n  refire_window_hours: 12\n\
+             redact:\n  private_ips: true\n  extra_keys: [channelName]\n  allow: [10.0.0.1]\n"
+        )
+        .replace("projects:", "forge:\n  evidence: inline\nprojects:");
+        let cfg = Config::parse(&set, Path::new("/tmp")).unwrap();
+        assert_eq!(cfg.incidents.group_window_seconds, 60);
+        assert_eq!(cfg.incidents.refire_window_hours, 12);
+        assert_eq!(cfg.incidents.group_max_wait_seconds, 600);
+        assert_eq!(cfg.forge.evidence, EvidenceMode::Inline);
+        assert!(cfg.redact.private_ips);
+        assert_eq!(cfg.redact.extra_keys, ["channelName"]);
+
+        for bad in [
+            "incidents:\n  group_window_seconds: 900\n",
+            "incidents:\n  history_limit: 0\n",
+            "incidents:\n  bogus: 1\n",
+            "redact:\n  extra_patterns: ['(unclosed']\n",
+            "redact:\n  bogus: 1\n",
         ] {
             assert!(
                 Config::parse(&format!("{MINIMAL}{bad}"), Path::new("/tmp")).is_err(),

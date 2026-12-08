@@ -125,6 +125,13 @@ forge:
   # Fix branches are named <branch_prefix>fix-<key>-<timestamp>.
   branch_prefix: traceway-sre/
 
+  # What to do with the files the coding tool saved as evidence. They are
+  # Traceway query output, so they hold production data.
+  #   summary  list each file with what it proves, and keep the files on this
+  #            machine, next to the job logs (default).
+  #   inline   paste each file into the body, after redaction.
+  evidence: summary
+
   # What to do with image files the coding tool saved as evidence.
   #   assets_branch  push them to the branch below and embed them (default).
   #   skip           only mention them by file name.
@@ -197,6 +204,53 @@ runtime:
   # interrupts a fix. Set to false to update by hand with the install script.
   # Only the service (`service install` or `supervise`) updates itself.
   auto_update: true
+
+# How alerts become incidents. An incident is one problem in production, with
+# the issue or the pull request the agent opened for it. It stays open until
+# the issue is closed or the pull request merged. Every value has a default.
+incidents:
+  # Alerts of one project that fire within this many seconds of each other
+  # are investigated together, as one incident, by one run of the coding
+  # tool. The agent waits this long after the last one before it starts.
+  group_window_seconds: 120
+
+  # The longest a group waits for more alerts before it starts anyway.
+  group_max_wait_seconds: 600
+
+  # An alert for a rule or an error of an open incident, within this many
+  # hours of the incident's last alert, is added to it without running the
+  # coding tool. Later than that, the coding tool checks whether it still is
+  # the same problem, since one rule can fire for different reasons.
+  refire_window_hours: 24
+
+  # Alerts added to an incident are reported in one comment at most this
+  # often.
+  comment_interval_hours: 6
+
+  # Before it investigates, the coding tool is shown every open incident and
+  # those closed in the last history_days, at most history_limit of them.
+  history_days: 30
+  history_limit: 50
+
+# What is hidden before anything is published: in pull requests, issues and
+# comments. Always hidden: secrets (tokens, keys, passwords, cookies), email
+# addresses, public IP addresses, user agents, user ids and names, card
+# numbers, and the values in URL query strings. Each value gets a placeholder
+# such as [ip-1], the same one everywhere in a body. Every value has a default.
+redact:
+  # Also hide private, loopback and link-local addresses. They are your own
+  # infrastructure, so they are shown by default.
+  private_ips: false
+
+  # More field names whose values are hidden, in JSON or key=value text.
+  # Matched without case, ignoring _ - and .
+  extra_keys: []
+
+  # Regular expressions. Every match is replaced with [redacted].
+  extra_patterns: []
+
+  # Values that are never hidden, such as your load balancer's public address.
+  allow: []
 
 # Optional. Send the agent's own telemetry to Traceway over OpenTelemetry:
 # every job as a trace, the daemon's log lines, failures and crashes as

@@ -1,12 +1,12 @@
 //! The worker loop: poll the sources, decide what needs work, run jobs,
 //! record what happened, and shut down cleanly.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -14,9 +14,13 @@ use tracing::{debug, error, info, warn};
 use crate::agent::{self, skills};
 use crate::config::{AckMode, Config, SourceKind};
 use crate::forge::{self, ExistingKind};
-use crate::job::{self, JobCtx, JobOutcome, ResolvedProject};
+use crate::incident::{self, Action, Grouper};
+use crate::job::{self, JobAlert, JobCtx, JobOutcome, ResolvedProject};
+use crate::redact::{self, Scrubber};
 use crate::report::{self, Kind, ReportInput, RunDetails};
-use crate::state::{HandledRecord, InstanceLock, Outcome, State, StateStore};
+use crate::state::{
+    Firing, HandledRecord, Incident, IncidentStatus, InstanceLock, Outcome, State, StateStore,
+};
 use crate::telemetry;
 use crate::traceway::sources::{
     AlertHistorySource, ManualSource, Notification, NotificationSource, PagesSource,
@@ -120,6 +124,14 @@ enum Decision {
     Run { attempt: u32 },
 }
 
+/// What waits beside an alert in a group: its source, and the attempt the
+/// job for it will be.
+#[derive(Clone)]
+struct Waiting {
+    source: Arc<dyn NotificationSource>,
+    attempt: u32,
+}
+
 struct Daemon {
     ctx: Arc<JobCtx>,
     projects: Vec<ResolvedProject>,
@@ -127,9 +139,17 @@ struct Daemon {
     opts: RunOptions,
     /// Sources that failed on the last poll, to log an outage only once.
     failing: HashSet<SourceKind>,
+    /// Alerts held until the others that fire with them have arrived.
+    grouper: Grouper<Waiting>,
+    /// Projects with a job running. A project runs one job at a time, so
+    /// each job sees the incidents the one before it reported.
+    busy: HashSet<String>,
+    /// Incidents whose comment failed, and when to try again.
+    comment_backoff: HashMap<String, DateTime<Utc>>,
 }
 
-type JobResult = (Notification, u32, JobOutcome);
+/// The project, the alerts and the attempt of a job, and how it ended.
+type JobResult = (String, Vec<JobAlert>, u32, JobOutcome);
 
 impl Daemon {
     fn project(&self, id: &str) -> Option<&ResolvedProject> {
@@ -173,68 +193,12 @@ impl Daemon {
             return Ok(Decision::Skip);
         }
 
-        if !known_uid {
-            // A new notification about something already being worked on:
-            // an open PR or issue covers it.
-            // A fix is a pull request in every repo it changed, which need
-            // not include the first one.
-            let mut existing = None;
-            for repo in &project.repos {
-                existing = self
-                    .ctx
-                    .forge
-                    .find_existing(&repo.path, &n.key, &cfg.forge.branch_prefix)
-                    .await
-                    .context("could not look for an existing PR or issue")?;
-                if existing.is_some() {
-                    break;
-                }
-            }
-            if let Some(existing) = existing {
-                info!(
-                    uid = %n.uid, key = %n.key, url = %existing.url,
-                    "already covered by an open {}",
-                    if existing.kind == ExistingKind::PullRequest { "pull request" } else { "issue" }
-                );
-                telemetry::poll_event(
-                    "notification.covered",
-                    &[
-                        ("sre.notification.uid", &n.uid),
-                        ("sre.job.key", &n.key),
-                        ("sre.job.urls", &existing.url),
-                    ],
-                );
-                let should_ack = !self.opts.dry_run
-                    && match cfg.traceway.acknowledge {
-                        AckMode::OnPr => existing.kind == ExistingKind::PullRequest,
-                        AckMode::OnAnyOutcome | AckMode::OnPickup => true,
-                        AckMode::Never => false,
-                    };
-                if should_ack {
-                    job::acknowledge(source.as_ref(), n).await;
-                }
-                self.ctx.state.update(|s| {
-                    let entry = s
-                        .handled
-                        .entry(n.key.clone())
-                        .or_insert_with(|| HandledRecord {
-                            outcome: Outcome::Covered,
-                            urls: Vec::new(),
-                            attempts: 0,
-                            last_attempt: Utc::now(),
-                            uids: Vec::new(),
-                            note: String::new(),
-                        });
-                    entry.outcome = Outcome::Covered;
-                    entry.urls = vec![existing.url.clone()];
-                    entry.last_attempt = Utc::now();
-                    if !entry.uids.contains(&n.uid) {
-                        entry.uids.push(n.uid.clone());
-                    }
-                    s.retries.retain(|_, r| r.key != n.key);
-                })?;
-                return Ok(Decision::Skip);
-            }
+        // A new alert about a key that belongs to an incident.
+        if !known_uid
+            && n.source != SourceKind::Manual
+            && let Some(decision) = self.check_incident(source, project, n).await?
+        {
+            return Ok(decision);
         }
 
         let attempt = match (&record, continues) {
@@ -242,6 +206,167 @@ impl Daemon {
             _ => 1,
         };
         Ok(Decision::Run { attempt })
+    }
+
+    /// The incident a new alert's key belongs to, and what that means for
+    /// it. `None` when it needs a job: no incident, or one the coding tool
+    /// has to look at again.
+    async fn check_incident(
+        &self,
+        source: &Arc<dyn NotificationSource>,
+        project: &ResolvedProject,
+        n: &Notification,
+    ) -> Result<Option<Decision>> {
+        let cfg = &self.ctx.cfg;
+        let now = Utc::now();
+        let at = n.created_at.unwrap_or(now);
+        let repo = &project.repos[0].path;
+
+        // The state knows which incident the key was tied to. That is asked
+        // first: a search lags behind an issue opened minutes ago.
+        let mut found = self.ctx.state.read(|s| s.incident_for_key(&n.key));
+        if found.is_none() {
+            // A key handled by a release from before incidents: its pull
+            // request or issue, by link.
+            found = self.ctx.state.read(|s| {
+                let record = s.handled.get(&n.key)?;
+                let published = matches!(
+                    record.outcome,
+                    Outcome::PrOpened | Outcome::IssueOpened | Outcome::Covered
+                );
+                (published && !record.urls.is_empty()).then(|| {
+                    (
+                        format!("earlier-{}", n.key),
+                        new_incident(project, &record.urls, &n.key, record.last_attempt),
+                    )
+                })
+            });
+        }
+        let mut adopted = false;
+        let mut adopted_pr = false;
+        if found.is_none() {
+            // Nothing in the state: a lost state file, or work of an older
+            // release. Its title marker finds it.
+            for repo in &project.repos {
+                let existing = self
+                    .ctx
+                    .forge
+                    .find_existing(&repo.path, &n.key, &cfg.forge.branch_prefix)
+                    .await
+                    .context("could not look for an existing PR or issue")?;
+                if let Some(existing) = existing {
+                    // An open issue of an older release, found by its dated
+                    // rule key, may be weeks old. The job sees it among the
+                    // known incidents and decides.
+                    if !existing.exact {
+                        return Ok(None);
+                    }
+                    found = Some((
+                        format!("found-{}", n.key),
+                        new_incident(project, &[existing.url], &n.key, at),
+                    ));
+                    adopted = true;
+                    adopted_pr = existing.kind == ExistingKind::PullRequest;
+                    break;
+                }
+            }
+        }
+        let Some((id, mut inc)) = found else {
+            return Ok(None);
+        };
+
+        inc.status = if adopted {
+            IncidentStatus::Open
+        } else {
+            incident::refresh_status(self.ctx.forge.as_ref(), repo, &inc.urls)
+                .await
+                .context("could not check where the incident stands")?
+        };
+        let window = chrono::Duration::hours(cfg.incidents.refire_window_hours as i64);
+        let action = incident::classify(inc.status, inc.last_seen, at, window);
+        if action == Action::Investigate {
+            // The job sees this incident in its list and decides.
+            let _ = self.ctx.state.update(|s| {
+                if let Some(tracked) = s.incidents.get_mut(&id) {
+                    tracked.status = inc.status;
+                }
+            });
+            return Ok(None);
+        }
+
+        let url = inc.urls[0].clone();
+        info!(
+            uid = %n.uid, key = %n.key, %url,
+            "{} {} incident",
+            if action == Action::Attach { "added to the open" } else { "muted by a not planned" },
+            if adopted_pr || inc.urls.iter().any(|u| u.contains("/pull/")) { "pull request" } else { "issue" }
+        );
+        telemetry::poll_event(
+            "notification.covered",
+            &[
+                ("sre.notification.uid", &n.uid),
+                ("sre.job.key", &n.key),
+                ("sre.job.urls", &url),
+            ],
+        );
+        let has_pr = adopted_pr || inc.urls.iter().any(|u| u.contains("/pull/"));
+        let should_ack = !self.opts.dry_run
+            && action == Action::Attach
+            && match cfg.traceway.acknowledge {
+                AckMode::OnPr => has_pr,
+                AckMode::OnAnyOutcome | AckMode::OnPickup => true,
+                AckMode::Never => false,
+            };
+        if should_ack {
+            job::acknowledge(source.as_ref(), n).await;
+        }
+
+        let urls = inc.urls.clone();
+        self.ctx.state.update(|s| {
+            let tracked = s.incidents.entry(id).or_insert(inc);
+            tracked.last_seen = tracked.last_seen.max(at);
+            tracked.alerts += 1;
+            if !tracked.keys.contains(&n.key) {
+                tracked.keys.push(n.key.clone());
+            }
+            if action == Action::Attach && !tracked.pending.iter().any(|f| f.uid == n.uid) {
+                tracked.pending.push(Firing {
+                    at,
+                    uid: n.uid.clone(),
+                    rule_name: n.rule_name.clone(),
+                    subject: n.subject.clone(),
+                });
+                // A rule that fires all day must not grow the state file
+                // without bound. The comment says how many were left out.
+                if tracked.pending.len() > MAX_PENDING {
+                    tracked.pending.remove(0);
+                }
+            }
+            let entry = s
+                .handled
+                .entry(n.key.clone())
+                .or_insert_with(|| HandledRecord {
+                    outcome: Outcome::Covered,
+                    urls: Vec::new(),
+                    attempts: 0,
+                    last_attempt: now,
+                    uids: Vec::new(),
+                    note: String::new(),
+                });
+            entry.outcome = Outcome::Covered;
+            entry.urls = urls;
+            entry.last_attempt = now;
+            entry.note = if action == Action::Attach {
+                "added to an open incident".into()
+            } else {
+                "incident closed as not planned".into()
+            };
+            if !entry.uids.contains(&n.uid) {
+                entry.uids.push(n.uid.clone());
+            }
+            s.retries.retain(|_, r| r.key != n.key);
+        })?;
+        Ok(Some(Decision::Skip))
     }
 
     fn record(&self, n: &Notification, attempt: u32, outcome: &JobOutcome) {
@@ -304,9 +429,116 @@ impl Daemon {
         }
     }
 
-    /// Dry run: print what a job would be based on, without doing it.
-    async fn preview(&self, project: &ResolvedProject, n: &Notification, attempt: u32) {
+    /// Record how a job ended, for each of its alerts. Alerts the coding
+    /// tool found unrelated are queued to run again on their own.
+    fn finish_job(
+        &mut self,
+        project_id: &str,
+        alerts: &[JobAlert],
+        attempt: u32,
+        outcome: &JobOutcome,
+        in_flight: &mut HashSet<String>,
+    ) {
+        self.busy.remove(project_id);
+        for alert in alerts {
+            in_flight.remove(&alert.n.key);
+        }
+        let result = self.ctx.state.update(|s| {
+            for alert in alerts {
+                s.solo.remove(&alert.n.uid);
+            }
+            for alert in alerts {
+                if outcome.unrelated.contains(&alert.n.uid) {
+                    s.solo.insert(alert.n.uid.clone(), alert.n.clone());
+                }
+            }
+        });
+        if let Err(err) = result {
+            error!("could not save the state file: {err:#}");
+        }
+        for alert in alerts {
+            if !outcome.unrelated.contains(&alert.n.uid) {
+                self.record(&alert.n, attempt, outcome);
+            }
+        }
+    }
+
+    /// Post the comments that report alerts added to open incidents, for
+    /// every incident whose last comment is old enough.
+    async fn flush_comments(&mut self) {
         let cfg = &self.ctx.cfg;
+        let now = Utc::now();
+        let interval = chrono::Duration::hours(cfg.incidents.comment_interval_hours as i64);
+        let due: Vec<(String, Incident)> = self.ctx.state.read(|s| {
+            s.incidents
+                .iter()
+                .filter(|(_, inc)| inc.is_open() && !inc.pending.is_empty())
+                .filter(|(_, inc)| inc.last_comment_at.is_none_or(|t| now - t >= interval))
+                .map(|(id, inc)| (id.clone(), inc.clone()))
+                .collect()
+        });
+        for (id, inc) in due {
+            if self
+                .comment_backoff
+                .get(&id)
+                .is_some_and(|until| now < *until)
+            {
+                continue;
+            }
+            let Some(repo) = self
+                .project(&inc.project_id)
+                .and_then(|p| p.repos.first())
+                .map(|r| r.path.clone())
+            else {
+                continue;
+            };
+            let Ok(mut scrubber) = Scrubber::new(&cfg.redact, &job::keep_query_hosts(cfg)) else {
+                continue;
+            };
+            let body = report::render_digest_comment(
+                &inc.pending,
+                &mut scrubber,
+                cfg.incidents.refire_window_hours,
+            );
+            let posted: Vec<String> = inc.pending.iter().map(|f| f.uid.clone()).collect();
+            let sent = if let Some(what) = redact::find_secret(&body) {
+                warn!(incident = %id, "not commenting: the comment still held a {what}");
+                true
+            } else {
+                match self
+                    .ctx
+                    .forge
+                    .comment(&repo, &inc.urls[0], &telemetry::redact(&body))
+                    .await
+                {
+                    Ok(()) => {
+                        info!(url = %inc.urls[0], "reported {} more alert(s) on the incident", posted.len());
+                        true
+                    }
+                    Err(err) => {
+                        warn!(url = %inc.urls[0], "could not comment on the incident: {err:#}");
+                        self.comment_backoff
+                            .insert(id.clone(), now + chrono::Duration::minutes(10));
+                        false
+                    }
+                }
+            };
+            if sent {
+                self.comment_backoff.remove(&id);
+                let _ = self.ctx.state.update(|s| {
+                    if let Some(tracked) = s.incidents.get_mut(&id) {
+                        tracked.pending.retain(|f| !posted.contains(&f.uid));
+                        tracked.last_comment_at = Some(now);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Dry run: print what a job would be based on, without doing it.
+    async fn preview(&self, project: &ResolvedProject, alerts: &[JobAlert], attempt: u32) {
+        let cfg = &self.ctx.cfg;
+        let n = &alerts[0].n;
         let facts = job::collect_facts(&self.ctx.tw, n).await;
         let placeholder = agent::AgentReport {
             status: "fixed".into(),
@@ -330,8 +562,10 @@ impl Daemon {
             turns: None,
             attempt,
             ack_note: String::new(),
+            redacted: None,
             notes: vec!["Dry run preview.".into()],
         };
+        let all: Vec<Notification> = alerts.iter().map(|a| a.n.clone()).collect();
         let body = report::render(&ReportInput {
             kind: Kind::PullRequest,
             notification: n,
@@ -343,6 +577,10 @@ impl Daemon {
             evidence: &[],
             diff_stat: "",
             limit: self.ctx.forge.body_limit(),
+            alerts: &all,
+            incident: None,
+            evidence_mode: cfg.forge.evidence,
+            evidence_kept_at: "",
         });
         let repos: Vec<String> = project
             .repos
@@ -352,6 +590,13 @@ impl Daemon {
         println!("\n================ dry run: {} ================", n.uid);
         println!("key:      {}", n.key);
         println!("source:   {}", n.source.label());
+        if alerts.len() > 1 {
+            let others: Vec<String> = alerts[1..]
+                .iter()
+                .map(|a| format!("{} ({})", a.n.uid, a.n.key))
+                .collect();
+            println!("grouped:  {}", others.join(", "));
+        }
         println!("project:  {} ({})", project.name, project.id);
         println!("repos:    {}", repos.join(", "));
         println!(
@@ -359,7 +604,7 @@ impl Daemon {
             forge::branch_name(&cfg.forge.branch_prefix, &n.key, "<timestamp>")
         );
         println!(
-            "would run {} and then open a PR or an issue.",
+            "would run {} and then open a PR or an issue, or comment on a known incident.",
             cfg.agent.tool.label()
         );
         println!("---------------- body preview ----------------");
@@ -367,15 +612,15 @@ impl Daemon {
         println!("==============================================\n");
     }
 
-    /// One pass over every source. Starts jobs up to the concurrency limit
-    /// and returns how many it started.
+    /// One pass: poll every source, hold new alerts in their groups, report
+    /// alerts added to incidents, and start the groups that are complete, up
+    /// to the concurrency limit. Returns how many jobs it started.
     async fn poll_once(
         &mut self,
         jobs: &mut JoinSet<JobResult>,
         in_flight: &mut HashSet<String>,
     ) -> usize {
-        let limit = self.ctx.cfg.runtime.max_concurrent_jobs;
-        let mut started = 0;
+        let now = Utc::now();
 
         for source in self.sources.clone() {
             let kind = source.kind();
@@ -402,14 +647,27 @@ impl Daemon {
                     continue;
                 }
             };
-            // Unfinished work this source no longer returns.
-            let retries: Vec<Notification> = self.ctx.state.read(|s| {
-                let pending = s.retries.values().filter(|r| r.source == kind);
-                pending.cloned().collect()
-            });
-            for retry in retries {
-                if !notifications.iter().any(|n| n.uid == retry.uid) {
-                    notifications.push(retry);
+            // Unfinished work this source no longer returns, and alerts that
+            // must run again on their own.
+            let (retries, solo): (Vec<Notification>, Vec<Notification>) =
+                self.ctx.state.read(|s| {
+                    (
+                        s.retries
+                            .values()
+                            .filter(|r| r.source == kind)
+                            .cloned()
+                            .collect(),
+                        s.solo
+                            .values()
+                            .filter(|r| r.source == kind)
+                            .cloned()
+                            .collect(),
+                    )
+                });
+            let solo_uids: HashSet<String> = solo.iter().map(|n| n.uid.clone()).collect();
+            for extra in retries.into_iter().chain(solo) {
+                if !notifications.iter().any(|n| n.uid == extra.uid) {
+                    notifications.push(extra);
                 }
             }
             debug!(
@@ -419,17 +677,22 @@ impl Daemon {
             );
 
             for n in notifications {
-                if in_flight.contains(&n.key) {
+                if in_flight.contains(&n.key) || self.grouper.contains_uid(&n.uid) {
                     continue;
-                }
-                if jobs.len() >= limit {
-                    break;
                 }
                 let Some(project) = self.project(&n.project_id).cloned() else {
                     continue;
                 };
+                let solo = solo_uids.contains(&n.uid);
                 let attempt = match self.decide(&source, &project, &n).await {
-                    Ok(Decision::Skip) => continue,
+                    Ok(Decision::Skip) => {
+                        if solo {
+                            let _ = self.ctx.state.update(|s| {
+                                s.solo.remove(&n.uid);
+                            });
+                        }
+                        continue;
+                    }
                     Ok(Decision::Run { attempt }) => attempt,
                     Err(err) => {
                         warn!(uid = %n.uid, "could not decide what to do: {err:#}");
@@ -441,45 +704,125 @@ impl Daemon {
                         continue;
                     }
                 };
+                let waiting = Waiting {
+                    source: source.clone(),
+                    attempt,
+                };
+                if solo {
+                    self.grouper.add_solo(n, waiting, now);
+                } else if let Some((n, waiting)) = self.grouper.join_key(n, waiting, now) {
+                    self.grouper.add(n, waiting, now);
+                }
+            }
+        }
 
-                if self.opts.dry_run {
-                    self.preview(&project, &n, attempt).await;
-                    // Remember it in memory so one dry run shows it once.
-                    let _ = self.ctx.state.update(|s| {
+        // After polling, so an alert added just now goes out without waiting
+        // for the next pass when its incident is due a comment.
+        if !self.opts.dry_run {
+            self.flush_comments().await;
+        }
+        self.start_ready(jobs, in_flight, now).await
+    }
+
+    /// Start the groups that are complete, as far as the limits allow.
+    async fn start_ready(
+        &mut self,
+        jobs: &mut JoinSet<JobResult>,
+        in_flight: &mut HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> usize {
+        let limit = self.ctx.cfg.runtime.max_concurrent_jobs;
+        let mut started = 0;
+        for group in self.grouper.take_ready(now, self.opts.once) {
+            if jobs.len() >= limit || self.busy.contains(&group.project_id) {
+                self.grouper.put_back(group);
+                continue;
+            }
+            let Some(project) = self.project(&group.project_id).cloned() else {
+                continue;
+            };
+            // The primary alert first, then the rest in the order they fired.
+            let primary_uid = group.primary().n.uid.clone();
+            let mut members = group.members;
+            members.sort_by_key(|m| (m.n.uid != primary_uid, m.at));
+            let attempt = members.iter().map(|m| m.extra.attempt).max().unwrap_or(1);
+            let alerts: Vec<JobAlert> = members
+                .into_iter()
+                .map(|m| JobAlert {
+                    source: m.extra.source,
+                    n: m.n,
+                })
+                .collect();
+
+            if self.opts.dry_run {
+                self.preview(&project, &alerts, attempt).await;
+                // Remember it in memory so one dry run shows it once.
+                let _ = self.ctx.state.update(|s| {
+                    for alert in &alerts {
                         s.handled.insert(
-                            n.key.clone(),
+                            alert.n.key.clone(),
                             HandledRecord {
                                 outcome: Outcome::Covered,
                                 urls: Vec::new(),
                                 attempts: attempt,
                                 last_attempt: Utc::now(),
-                                uids: vec![n.uid.clone()],
+                                uids: vec![alert.n.uid.clone()],
                                 note: "dry run".into(),
                             },
                         );
-                    });
-                    started += 1;
-                    continue;
-                }
-
-                in_flight.insert(n.key.clone());
-                let ctx = self.ctx.clone();
-                let source = source.clone();
-                telemetry::poll_event(
-                    "job.started",
-                    &[("sre.notification.uid", &n.uid), ("sre.job.key", &n.key)],
-                );
-                // The job is a trace of its own that links back to this poll.
-                jobs.spawn(telemetry::PollScope::current().spawnable(async move {
-                    let outcome = job::run_job(&ctx, &project, source.as_ref(), &n, attempt).await;
-                    (n, attempt, outcome)
-                }));
+                    }
+                });
                 started += 1;
+                continue;
             }
+
+            for alert in &alerts {
+                in_flight.insert(alert.n.key.clone());
+            }
+            self.busy.insert(project.id.clone());
+            let ctx = self.ctx.clone();
+            let n = &alerts[0].n;
+            telemetry::poll_event(
+                "job.started",
+                &[("sre.notification.uid", &n.uid), ("sre.job.key", &n.key)],
+            );
+            if alerts.len() > 1 {
+                info!(key = %n.key, "investigating {} alerts together", alerts.len());
+            }
+            // The job is a trace of its own that links back to this poll.
+            jobs.spawn(telemetry::PollScope::current().spawnable(async move {
+                let outcome = job::run_job(&ctx, &project, &alerts, attempt).await;
+                (project.id.clone(), alerts, attempt, outcome)
+            }));
+            started += 1;
         }
         started
     }
 }
+
+/// A tracked incident for a page found outside the state.
+fn new_incident(
+    project: &ResolvedProject,
+    urls: &[String],
+    key: &str,
+    last_seen: DateTime<Utc>,
+) -> Incident {
+    Incident {
+        project_id: project.id.clone(),
+        title: String::new(),
+        urls: urls.to_vec(),
+        keys: vec![key.to_string()],
+        opened_at: last_seen,
+        last_seen,
+        alerts: 1,
+        status: IncidentStatus::Open,
+        pending: Vec::new(),
+        last_comment_at: Some(last_seen),
+    }
+}
+
+/// The most alerts one incident keeps for its next comment.
+const MAX_PENDING: usize = 100;
 
 /// Run one job by hand for a known issue, instead of waiting for an alert.
 #[derive(Debug, Clone)]
@@ -581,6 +924,12 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
         sources,
         opts,
         failing: HashSet::new(),
+        grouper: Grouper::new(
+            cfg.incidents.group_window_seconds,
+            cfg.incidents.group_max_wait_seconds,
+        ),
+        busy: HashSet::new(),
+        comment_backoff: HashMap::new(),
     };
 
     let names: Vec<String> = daemon
@@ -629,7 +978,11 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
             let started = poll.run(daemon.poll_once(&mut jobs, &mut in_flight)).await;
             poll.finish(started);
 
-            if opts.once && jobs.is_empty() && (started == 0 || opts.dry_run) {
+            if opts.once
+                && jobs.is_empty()
+                && daemon.grouper.is_empty()
+                && (started == 0 || opts.dry_run)
+            {
                 break;
             }
         }
@@ -661,9 +1014,8 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
             }
             Some(joined) = jobs.join_next(), if !jobs.is_empty() => {
                 match joined {
-                    Ok((n, attempt, outcome)) => {
-                        in_flight.remove(&n.key);
-                        daemon.record(&n, attempt, &outcome);
+                    Ok((project_id, alerts, attempt, outcome)) => {
+                        daemon.finish_job(&project_id, &alerts, attempt, &outcome, &mut in_flight);
                     }
                     Err(err) => {
                         // A panic inside a job. The key stays in flight until
@@ -671,6 +1023,7 @@ pub async fn run(cfg: Config, mut opts: RunOptions, manual: Option<ManualTrigger
                         error!("a job crashed: {err}");
                         if jobs.is_empty() {
                             in_flight.clear();
+                            daemon.busy.clear();
                         }
                     }
                 }

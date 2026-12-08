@@ -19,8 +19,15 @@ use crate::traceway::sources::Notification;
 pub enum Outcome {
     PrOpened,
     IssueOpened,
-    /// An open PR or issue for the same key already existed.
+    /// An open incident already covered the key, so no coding tool ran. The
+    /// firing was added to that incident instead.
     Covered,
+    /// The coding tool investigated and tied the alert to an incident that
+    /// already existed. It was reported there as a comment.
+    Connected,
+    /// The report still held a secret after redaction, so nothing was
+    /// published. The body was saved for a person to look at.
+    Withheld,
     /// The run broke before anything could be published.
     Failed,
 }
@@ -44,6 +51,87 @@ pub struct HandledRecord {
     pub uids: Vec<String>,
     #[serde(default)]
     pub note: String,
+}
+
+/// One problem in production and everything the agent published about it:
+/// the issue or the pull requests, and the work keys (rules, issue hashes)
+/// whose alerts turned out to be this problem. An incident stays open until
+/// its issue is closed or its pull request is merged. Later alerts for one
+/// of its keys are added to it instead of starting over.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Incident {
+    pub project_id: String,
+    /// One line naming the problem, from the report that opened it.
+    #[serde(default)]
+    pub title: String,
+    /// Where it lives. The first one takes the comments.
+    pub urls: Vec<String>,
+    /// Work keys tied to it.
+    pub keys: Vec<String>,
+    pub opened_at: DateTime<Utc>,
+    /// The latest alert tied to it.
+    pub last_seen: DateTime<Utc>,
+    /// Alerts tied to it, the one that opened it included.
+    #[serde(default)]
+    pub alerts: u32,
+    #[serde(default)]
+    pub status: IncidentStatus,
+    /// Alerts added since the last comment, waiting for the next one.
+    #[serde(default)]
+    pub pending: Vec<Firing>,
+    /// When the agent last commented, or opened it.
+    #[serde(default)]
+    pub last_comment_at: Option<DateTime<Utc>>,
+}
+
+impl Incident {
+    pub fn is_open(&self) -> bool {
+        self.status == IncidentStatus::Open
+    }
+}
+
+/// Where an incident stands, as its issue or pull request says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentStatus {
+    /// The issue is open, or the pull request is open and not merged.
+    #[default]
+    Open,
+    /// A pull request of it was merged.
+    Merged,
+    /// Closed as fixed.
+    Completed,
+    /// Closed as not planned: a person decided this is not worth acting on.
+    NotPlanned,
+    /// Closed as a duplicate of something else.
+    Duplicate,
+    /// Closed for another reason, or a pull request closed without merging.
+    Closed,
+}
+
+impl IncidentStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            IncidentStatus::Open => "open",
+            IncidentStatus::Merged => "merged",
+            IncidentStatus::Completed => "closed as completed",
+            IncidentStatus::NotPlanned => "closed as not planned",
+            IncidentStatus::Duplicate => "closed as a duplicate",
+            IncidentStatus::Closed => "closed",
+        }
+    }
+}
+
+/// One alert added to an incident without a run of the coding tool. Only
+/// validated fields and text that is redacted before it is shown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Firing {
+    pub at: DateTime<Utc>,
+    pub uid: String,
+    #[serde(default)]
+    pub rule_name: String,
+    #[serde(default)]
+    pub subject: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +167,38 @@ pub struct State {
     /// lookback window. The daemon adds these back to every poll.
     #[serde(default)]
     pub retries: BTreeMap<String, Notification>,
+    /// Incident id to the incident.
+    #[serde(default)]
+    pub incidents: BTreeMap<String, Incident>,
+    /// Notification uid to the notification, for alerts the coding tool
+    /// found unrelated to the rest of their group. Each one runs again on
+    /// its own.
+    #[serde(default)]
+    pub solo: BTreeMap<String, Notification>,
+}
+
+impl State {
+    /// The incident a work key was last tied to.
+    pub fn incident_for_key(&self, key: &str) -> Option<(String, Incident)> {
+        self.incidents
+            .iter()
+            .filter(|(_, inc)| inc.keys.iter().any(|k| k == key))
+            .max_by_key(|(_, inc)| inc.last_seen)
+            .map(|(id, inc)| (id.clone(), inc.clone()))
+    }
+
+    /// The incident that lives at `url`.
+    pub fn incident_by_url(&self, url: &str) -> Option<(String, Incident)> {
+        self.incidents
+            .iter()
+            .find(|(_, inc)| inc.urls.iter().any(|u| same_url(u, url)))
+            .map(|(id, inc)| (id.clone(), inc.clone()))
+    }
+}
+
+/// Two links to the same issue or pull request.
+pub fn same_url(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
 }
 
 pub struct StateStore {
@@ -139,11 +259,17 @@ impl StateStore {
     pub fn prune(&self, days: i64) -> Result<usize> {
         let cutoff = Utc::now() - Duration::days(days);
         self.update(|s| {
-            let before = s.handled.len();
+            let before = s.handled.len() + s.incidents.len();
             s.handled.retain(|_, r| r.last_attempt >= cutoff);
             s.retries
                 .retain(|_, r| r.created_at.is_none_or(|t| t >= cutoff));
-            before - s.handled.len()
+            s.solo
+                .retain(|_, r| r.created_at.is_none_or(|t| t >= cutoff));
+            // An open incident is kept however old it is: its next alert
+            // still belongs to it.
+            s.incidents
+                .retain(|_, inc| inc.is_open() || inc.last_seen >= cutoff);
+            before - s.handled.len() - s.incidents.len()
         })
     }
 }
@@ -231,6 +357,72 @@ mod tests {
         assert_eq!(reloaded.read(|s| s.handled.len()), 2);
         assert_eq!(reloaded.prune(90).unwrap(), 1);
         assert!(reloaded.read(|s| s.handled.contains_key("fresh")));
+    }
+
+    fn incident(keys: &[&str], url: &str, status: IncidentStatus, days_ago: i64) -> Incident {
+        let at = Utc::now() - Duration::days(days_ago);
+        Incident {
+            project_id: "p".into(),
+            title: String::new(),
+            urls: vec![url.into()],
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            opened_at: at,
+            last_seen: at,
+            alerts: 1,
+            status,
+            pending: vec![],
+            last_comment_at: None,
+        }
+    }
+
+    #[test]
+    fn incidents_are_found_by_key_and_link_and_open_ones_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::load(&dir.path().join("state.json")).unwrap();
+        store
+            .update(|s| {
+                let old = incident(
+                    &["rule-51"],
+                    "https://g/o/r/issues/2",
+                    IncidentStatus::Completed,
+                    9,
+                );
+                let new = incident(
+                    &["rule-51", "rule-17"],
+                    "https://g/o/r/issues/5",
+                    IncidentStatus::NotPlanned,
+                    2,
+                );
+                let ancient = incident(
+                    &["rule-3"],
+                    "https://g/o/r/issues/1",
+                    IncidentStatus::Completed,
+                    200,
+                );
+                let open = incident(
+                    &["rule-4"],
+                    "https://g/o/r/issues/3",
+                    IncidentStatus::Open,
+                    200,
+                );
+                s.incidents.insert("a".into(), old);
+                s.incidents.insert("b".into(), new);
+                s.incidents.insert("c".into(), ancient);
+                s.incidents.insert("d".into(), open);
+            })
+            .unwrap();
+        // The latest incident a key was tied to.
+        let (id, _) = store.read(|s| s.incident_for_key("rule-51")).unwrap();
+        assert_eq!(id, "b");
+        assert!(store.read(|s| s.incident_for_key("rule-9")).is_none());
+        let (id, _) = store
+            .read(|s| s.incident_by_url("https://g/o/r/issues/2/"))
+            .unwrap();
+        assert_eq!(id, "a");
+
+        store.prune(90).unwrap();
+        let left: Vec<String> = store.read(|s| s.incidents.keys().cloned().collect());
+        assert_eq!(left, ["a", "b", "d"]);
     }
 
     #[test]

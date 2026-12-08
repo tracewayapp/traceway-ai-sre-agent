@@ -6,17 +6,21 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use crate::agent::prompt::{self, PromptInput, WorktreeInfo};
+use crate::agent::prompt::{self, IncidentsInfo, PromptInput, WorktreeInfo};
 use crate::agent::{AgentReport, AgentRequest, AgentRun, CodingAgent, skills};
 use crate::config::{
-    AckMode, Config, EvidenceImages, PermissionMode, RepoConfig, SourceKind, home_dir,
+    AckMode, Config, EvidenceImages, EvidenceMode, PermissionMode, RepoConfig, SourceKind, home_dir,
 };
 use crate::forge::{Forge, IssueRequest, PrRequest, branch_name};
 use crate::git;
-use crate::report::{self, Evidence, Facts, Kind, ReportInput, RunDetails};
-use crate::state::{ActiveJob, ActiveWorktree, Outcome, StateStore};
+use crate::incident::{self, KnownIncident};
+use crate::redact::{self, Scrubber};
+use crate::report::{self, CommentInput, Evidence, Facts, Kind, ReportInput, RunDetails};
+use crate::state::{
+    ActiveJob, ActiveWorktree, Incident, IncidentStatus, Outcome, StateStore, same_url,
+};
 use crate::telemetry;
 use crate::traceway::sources::{AckOutcome, Notification, NotificationSource};
 use crate::traceway::{Traceway, as_tw_error};
@@ -53,6 +57,9 @@ pub struct JobOutcome {
     pub outcome: Outcome,
     pub urls: Vec<String>,
     pub note: String,
+    /// Uids of alerts the coding tool found unrelated to the rest of the
+    /// job. They are investigated again, each on its own.
+    pub unrelated: Vec<String>,
 }
 
 pub(crate) struct Worktree {
@@ -416,21 +423,31 @@ pub async fn sweep_leftovers(state: &StateStore) -> usize {
     ids.len()
 }
 
+/// One alert of a job, with the source that raised it. The source is what
+/// acknowledges it.
+#[derive(Clone)]
+pub struct JobAlert {
+    pub source: Arc<dyn NotificationSource>,
+    pub n: Notification,
+}
+
+/// Run one job for a group of alerts. The first alert names the job: its
+/// key is the branch and the title marker, its details head the report.
 pub async fn run_job(
     ctx: &JobCtx,
     project: &ResolvedProject,
-    source: &dyn NotificationSource,
-    n: &Notification,
+    alerts: &[JobAlert],
     attempt: u32,
 ) -> JobOutcome {
     // One trace per job. The job runs inside it, so its log lines carry the
     // trace id and its subprocesses become child spans.
+    let n = &alerts[0].n;
     let started = Utc::now();
     let job_id = format!("{}-{}", n.key, started.format("%Y%m%d%H%M%S"));
     let trace = telemetry::start_job(ctx, project, n, &job_id, attempt);
     trace
         .run(run_job_traced(
-            ctx, project, source, n, attempt, started, &trace,
+            ctx, project, alerts, attempt, started, &trace,
         ))
         .await
 }
@@ -438,23 +455,23 @@ pub async fn run_job(
 async fn run_job_traced(
     ctx: &JobCtx,
     project: &ResolvedProject,
-    source: &dyn NotificationSource,
-    n: &Notification,
+    alerts: &[JobAlert],
     attempt: u32,
     started: DateTime<Utc>,
     trace: &telemetry::JobScope,
 ) -> JobOutcome {
+    let n = &alerts[0].n;
     let stamp = started.format("%Y%m%d%H%M%S").to_string();
     let job_id = format!("{}-{stamp}", n.key);
     let job_dir = ctx.cfg.runtime.work_dir.join(&job_id);
     let final_attempt = attempt >= ctx.cfg.runtime.max_attempts_per_issue;
 
-    info!(job = %job_id, uid = %n.uid, attempt, "starting job");
+    info!(job = %job_id, uid = %n.uid, alerts = alerts.len(), attempt, "starting job");
+    telemetry::job_attr("sre.job.alerts", alerts.len() as i64);
     let result = run_inner(
         ctx,
         project,
-        source,
-        n,
+        alerts,
         attempt,
         final_attempt,
         &job_id,
@@ -481,10 +498,11 @@ async fn run_job_traced(
         Ok(outcome) => {
             info!(job = %job_id, outcome = ?outcome.outcome, urls = ?outcome.urls, "job finished");
             trace.set("sre.job.urls", outcome.urls.join(" "));
-            trace.finish(if outcome.outcome == Outcome::PrOpened {
-                "pr"
-            } else {
-                "issue"
+            trace.finish(match outcome.outcome {
+                Outcome::PrOpened => "pr",
+                Outcome::Connected => "connected",
+                Outcome::Withheld => "withheld",
+                _ => "issue",
             });
             outcome
         }
@@ -495,17 +513,223 @@ async fn run_job_traced(
                 outcome: Outcome::Failed,
                 urls: Vec::new(),
                 note: format!("{err:#}"),
+                unrelated: Vec::new(),
             }
         }
     }
+}
+
+/// Hosts whose links keep their query strings through redaction: the
+/// Traceway server the agent links to, and the code host.
+pub(crate) fn keep_query_hosts(cfg: &Config) -> Vec<String> {
+    let mut hosts = vec!["github.com".to_string()];
+    let url = cfg.traceway.server_url();
+    if let Some(rest) = url.split_once("://").map(|(_, rest)| rest) {
+        let host = rest.split(['/', ':']).next().unwrap_or_default();
+        if !host.is_empty() {
+            hosts.push(host.to_string());
+        }
+    }
+    hosts
+}
+
+/// The incidents the coding tool is shown: the agent's issues and pull
+/// requests in every repo of the project, joined with what the state knows.
+/// Fails only when no repo could be listed.
+async fn load_known_incidents(
+    ctx: &JobCtx,
+    project: &ResolvedProject,
+    job_keys: &[String],
+) -> Result<Vec<KnownIncident>> {
+    let cfg = &ctx.cfg;
+    let mut items = Vec::new();
+    let mut failures = Vec::new();
+    for repo in &project.repos {
+        match ctx
+            .forge
+            .list_agent_work(&repo.path, &cfg.forge.labels, 100)
+            .await
+        {
+            Ok(found) => items.extend(found),
+            Err(err) => failures.push(format!("{}: {err:#}", repo.name())),
+        }
+    }
+    if !failures.is_empty() && failures.len() == project.repos.len() {
+        bail!("{}", failures.join("; "));
+    }
+    for failure in &failures {
+        warn!("could not list earlier incidents in {failure}");
+    }
+    let tracked: Vec<Incident> = ctx.state.read(|s| {
+        s.incidents
+            .values()
+            .filter(|inc| inc.project_id == project.id)
+            .cloned()
+            .collect()
+    });
+    Ok(incident::known_incidents(
+        &items,
+        &tracked,
+        job_keys,
+        Utc::now(),
+        cfg.incidents.history_days,
+        cfg.incidents.history_limit,
+    ))
+}
+
+/// The distinct work keys of some alerts, in order.
+fn keys_of<'a>(alerts: impl IntoIterator<Item = &'a Notification>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for n in alerts {
+        if !keys.contains(&n.key) {
+            keys.push(n.key.clone());
+        }
+    }
+    keys
+}
+
+/// Record a new incident for what this job published.
+fn open_incident(
+    ctx: &JobCtx,
+    job_id: &str,
+    project: &ResolvedProject,
+    title: &str,
+    urls: &[String],
+    linked: &[Notification],
+) {
+    let now = Utc::now();
+    let incident = Incident {
+        project_id: project.id.clone(),
+        title: report::one_line(title, 120),
+        urls: urls.to_vec(),
+        keys: keys_of(linked),
+        opened_at: now,
+        last_seen: linked
+            .iter()
+            .filter_map(|n| n.created_at)
+            .max()
+            .unwrap_or(now),
+        alerts: linked.len() as u32,
+        status: IncidentStatus::Open,
+        pending: Vec::new(),
+        last_comment_at: Some(now),
+    };
+    if let Err(err) = ctx.state.update(|s| {
+        s.incidents.insert(job_id.to_string(), incident);
+    }) {
+        warn!("could not record the incident: {err:#}");
+    }
+}
+
+/// Tie alerts to an incident the agent reported earlier, and record any
+/// pull requests opened for it.
+fn link_incident(
+    ctx: &JobCtx,
+    job_id: &str,
+    project: &ResolvedProject,
+    target: &KnownIncident,
+    linked: &[Notification],
+    new_urls: &[String],
+) {
+    let now = Utc::now();
+    let last = linked
+        .iter()
+        .filter_map(|n| n.created_at)
+        .max()
+        .unwrap_or(now);
+    let result = ctx.state.update(|s| {
+        let id = s
+            .incident_by_url(&target.url)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| format!("{job_id}-linked"));
+        let entry = s.incidents.entry(id).or_insert_with(|| Incident {
+            project_id: project.id.clone(),
+            title: target.title.clone(),
+            urls: vec![target.url.clone()],
+            keys: target.keys.clone(),
+            opened_at: now,
+            last_seen: last,
+            alerts: target.alerts_tied_to_it,
+            status: target.state,
+            pending: Vec::new(),
+            last_comment_at: Some(now),
+        });
+        for key in keys_of(linked) {
+            if !entry.keys.contains(&key) {
+                entry.keys.push(key);
+            }
+        }
+        for url in new_urls {
+            if !entry.urls.iter().any(|u| same_url(u, url)) {
+                entry.urls.push(url.clone());
+            }
+        }
+        if !new_urls.is_empty() {
+            entry.status = IncidentStatus::Open;
+        }
+        entry.last_seen = entry.last_seen.max(last);
+        entry.alerts += linked.len() as u32;
+        entry.last_comment_at = Some(now);
+    });
+    if let Err(err) = result {
+        warn!("could not record the incident: {err:#}");
+    }
+}
+
+/// Keep a body that still held a secret where a person can look at it, and
+/// publish nothing.
+fn withhold(ctx: &JobCtx, job_id: &str, what: &str, body: &str) -> JobOutcome {
+    let path = ctx
+        .cfg
+        .runtime
+        .log_dir
+        .join(format!("{job_id}-withheld.md"));
+    let _ = std::fs::create_dir_all(&ctx.cfg.runtime.log_dir);
+    if let Err(err) = std::fs::write(&path, telemetry::redact(body).as_bytes()) {
+        warn!("could not save the withheld report: {err}");
+    }
+    let note = format!(
+        "nothing was published: the report still held a {what} after redaction. It was saved to {}",
+        path.display()
+    );
+    error!(job = %job_id, "{note}");
+    telemetry::agent_rejected("ReportWithheld", &note);
+    JobOutcome {
+        outcome: Outcome::Withheld,
+        urls: Vec::new(),
+        note,
+        unrelated: Vec::new(),
+    }
+}
+
+/// Copy the evidence next to the job logs, since the job folder is removed
+/// and the files are not published.
+fn keep_evidence(dir: &Path, log_dir: &Path, job_id: &str) -> Option<PathBuf> {
+    let target = log_dir.join(format!("{job_id}-evidence"));
+    let entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    std::fs::create_dir_all(&target).ok()?;
+    for entry in entries.into_iter().take(MAX_EVIDENCE_FILES) {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_file() {
+            let _ = std::fs::copy(entry.path(), target.join(entry.file_name()));
+        }
+    }
+    Some(target)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     ctx: &JobCtx,
     project: &ResolvedProject,
-    source: &dyn NotificationSource,
-    n: &Notification,
+    alerts: &[JobAlert],
     attempt: u32,
     final_attempt: bool,
     job_id: &str,
@@ -513,20 +737,26 @@ async fn run_inner(
     started: DateTime<Utc>,
 ) -> Result<JobOutcome> {
     let cfg = &ctx.cfg;
+    let n = &alerts[0].n;
     telemetry::phase("collect_facts");
-    let facts = collect_facts(&ctx.tw, n).await;
+    let mut facts = collect_facts(&ctx.tw, n).await;
 
     let mut pickup_ack = String::new();
     if cfg.traceway.acknowledge == AckMode::OnPickup {
-        if n.source == SourceKind::Pages {
-            // Once acknowledged, the page is no longer in the open list the
-            // source polls. Remember it first, so a job that fails or is
-            // interrupted after this point is still picked up again.
-            ctx.state.update(|s| {
-                s.retries.insert(n.uid.clone(), n.clone());
-            })?;
+        for alert in alerts {
+            if alert.n.source == SourceKind::Pages {
+                // Once acknowledged, the page is no longer in the open list
+                // the source polls. Remember it first, so a job that fails
+                // or is interrupted after this point is still picked up again.
+                ctx.state.update(|s| {
+                    s.retries.insert(alert.n.uid.clone(), alert.n.clone());
+                })?;
+            }
+            let note = acknowledge(alert.source.as_ref(), &alert.n).await;
+            if alert.n.uid == n.uid {
+                pickup_ack = note;
+            }
         }
-        pickup_ack = acknowledge(source, n).await;
     }
 
     telemetry::phase("worktree");
@@ -558,6 +788,41 @@ async fn run_inner(
     )?;
     let bundle = skills::install(job_dir, ctx.traceway_skill.as_deref(), &[])?;
 
+    // What the agent already reported, so the coding tool can tie these
+    // alerts to it instead of reporting the same problem again.
+    telemetry::phase("incidents");
+    let all_alerts: Vec<Notification> = alerts.iter().map(|a| a.n.clone()).collect();
+    let job_keys = keys_of(&all_alerts);
+    let incidents_path = job_dir.join("incidents.json");
+    let mut notes: Vec<String> = Vec::new();
+    let known = match load_known_incidents(ctx, project, &job_keys).await {
+        Ok(known) => {
+            if !known.is_empty() {
+                incident::write_known_incidents(&incidents_path, &known)?;
+            }
+            Some(known)
+        }
+        Err(err) => {
+            warn!(job = %job_id, "could not list the incidents reported earlier: {err:#}");
+            notes.push(
+                "The incidents reported earlier could not be listed, so the coding tool could \
+                 not check whether this is one of them."
+                    .to_string(),
+            );
+            None
+        }
+    };
+    let known_list: &[KnownIncident] = known.as_deref().unwrap_or(&[]);
+    let incidents_info = match &known {
+        Some(list) if !list.is_empty() => IncidentsInfo::File {
+            path: &incidents_path,
+            count: list.len(),
+            days: cfg.incidents.history_days,
+        },
+        Some(_) => IncidentsInfo::None,
+        None => IncidentsInfo::Unavailable,
+    };
+
     let restricted = cfg.agent.permission_mode == PermissionMode::Restricted;
     let infos: Vec<WorktreeInfo> = worktrees
         .iter()
@@ -576,6 +841,8 @@ async fn run_inner(
         bundle: &bundle,
         restricted,
         other_projects: &others,
+        alerts: &all_alerts,
+        incidents: incidents_info,
     });
 
     let mut extra_dirs: Vec<PathBuf> = worktrees.iter().skip(1).map(|w| w.path.clone()).collect();
@@ -622,7 +889,6 @@ async fn run_inner(
         }
     };
 
-    let mut notes: Vec<String> = Vec::new();
     let (mut agent_report, cost_usd, turns) = match (run, agent_error) {
         (
             Some(AgentRun {
@@ -698,6 +964,38 @@ async fn run_inner(
     agent_report.redact();
 
     telemetry::phase("validate");
+    // The incident the tool tied the alerts to must be one it was shown.
+    let mut target: Option<KnownIncident> = None;
+    if !agent_report.incident.trim().is_empty() {
+        match incident::find_known(known_list, &agent_report.incident) {
+            Some(known) => target = Some(known.clone()),
+            None => notes.push(format!(
+                "The coding tool tied these alerts to `{}`, which is not one of the incidents \
+                 it was shown, so they were reported as a new incident.",
+                report::one_line(&agent_report.incident, 120).replace('`', "'")
+            )),
+        }
+    }
+    if agent_report.is_connected() && target.is_none() {
+        agent_report.status = "not_fixed".into();
+    }
+    // Alerts with another cause run again on their own. The alert the job
+    // is named after always stays.
+    let mut unrelated: Vec<String> = Vec::new();
+    for uid in &agent_report.unrelated_alerts {
+        if uid != &n.uid && alerts.iter().any(|a| &a.n.uid == uid) && !unrelated.contains(uid) {
+            unrelated.push(uid.clone());
+        }
+    }
+    let linked: Vec<&JobAlert> = alerts
+        .iter()
+        .filter(|a| !unrelated.contains(&a.n.uid))
+        .collect();
+    if !unrelated.is_empty() {
+        info!(job = %job_id, "{} alert(s) will be investigated on their own", unrelated.len());
+    }
+    telemetry::job_attr("sre.job.connected", target.is_some());
+
     // Which repos did the tool actually change?
     let mut changed: Vec<(&Worktree, Vec<String>)> = Vec::new();
     for wt in &worktrees {
@@ -756,6 +1054,8 @@ async fn run_inner(
         }
         changed.clear();
     }
+    // Without a fix, alerts tied to a known incident become a comment there.
+    let comment_only = !fixed && target.is_some();
 
     let (mut evidence, images) = gather_evidence(&evidence_dir, &agent_report);
     let kind = if fixed {
@@ -763,10 +1063,43 @@ async fn run_inner(
     } else {
         Kind::Issue
     };
-    let (ack_after, mut ack_note) = ack_plan(cfg.traceway.acknowledge, n, kind);
+    // A comment acknowledges the way the incident it lands on would.
+    let ack_kind = match &target {
+        Some(t) if comment_only && t.is_pull_request => Kind::PullRequest,
+        _ => kind,
+    };
+    // The page of the group, when one of its alerts opened one.
+    let paged = linked
+        .iter()
+        .map(|a| &a.n)
+        .find(|a| a.source == SourceKind::Pages && a.page_id.is_some())
+        .unwrap_or(n);
+    let (_, mut ack_note) = ack_plan(cfg.traceway.acknowledge, paged, ack_kind);
     if !pickup_ack.is_empty() {
         ack_note = format!("{pickup_ack} (on pickup)");
     }
+
+    // Everything from production or from the tool is redacted before it is
+    // shown anywhere, the stack trace and the alert subjects included.
+    telemetry::phase("redact");
+    let mut scrubber = Scrubber::new(&cfg.redact, &keep_query_hosts(cfg))
+        .map_err(|err| anyhow::anyhow!("redact: {err}"))?;
+    let mut shown: Vec<Notification> = linked.iter().map(|a| a.n.clone()).collect();
+    report::scrub_inputs(
+        &mut scrubber,
+        &mut agent_report,
+        &mut evidence,
+        &mut shown,
+        &mut facts,
+    );
+    telemetry::job_attr("sre.job.redacted", scrubber.total() as i64);
+    let kept_at = if cfg.forge.evidence == EvidenceMode::Summary {
+        keep_evidence(&evidence_dir, &cfg.runtime.log_dir, job_id)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     telemetry::phase("publish");
     telemetry::job_attr("sre.job.fixed", fixed);
@@ -775,11 +1108,19 @@ async fn run_inner(
         changed.iter().map(|(_, files)| files.len()).sum::<usize>() as i64,
     );
     // Images need a public home before the body can embed them.
-    if !images.is_empty() && cfg.forge.evidence_images == EvidenceImages::AssetsBranch {
-        let target = changed.first().map(|(wt, _)| *wt).unwrap_or(primary);
+    if !comment_only
+        && !images.is_empty()
+        && cfg.forge.evidence_images == EvidenceImages::AssetsBranch
+    {
+        let target_wt = changed.first().map(|(wt, _)| *wt).unwrap_or(primary);
         match ctx
             .forge
-            .upload_assets(&target.repo.path, &target.repo.remote, job_id, &images)
+            .upload_assets(
+                &target_wt.repo.path,
+                &target_wt.repo.remote,
+                job_id,
+                &images,
+            )
             .await
         {
             Ok(uploaded) => {
@@ -799,6 +1140,8 @@ async fn run_inner(
         }
     }
 
+    // A note can quote a command the tool tried, headers and tokens included.
+    let notes: Vec<String> = notes.iter().map(|note| scrubber.scrub(note)).collect();
     let run_details = RunDetails {
         tool_label: cfg.agent.tool.label().to_string(),
         tool_version: ctx.agent_version.clone(),
@@ -811,36 +1154,69 @@ async fn run_inner(
         turns,
         attempt,
         ack_note,
+        redacted: scrubber.summary(),
         notes,
     };
-    let title = report::title(kind, &agent_report, n);
+    let shown_n = &shown[0];
+    let title = report::title(kind, &agent_report, shown_n);
+    let linked_n: Vec<Notification> = linked.iter().map(|a| a.n.clone()).collect();
     let mut urls = Vec::new();
 
-    if fixed {
-        let message = report::commit_message(&agent_report, n);
-        // Push every repo before opening any PR, so a push failure leaves
-        // no half-published fix behind.
-        let mut pushed: Vec<(&Worktree, String)> = Vec::new();
+    let outcome = if comment_only {
+        let target = target.as_ref().expect("a comment has a target");
+        let body = report::render_incident_comment(&CommentInput {
+            alerts: &shown,
+            report: &agent_report,
+            run: &run_details,
+            facts: &facts,
+            server_url: cfg.traceway.server_url(),
+            pull_requests: &[],
+            limit: ctx.forge.body_limit(),
+        });
+        if let Some(what) = redact::find_secret(&body) {
+            return Ok(withhold(ctx, job_id, what, &body));
+        }
+        ctx.forge
+            .comment(&primary.repo.path, &target.url, &telemetry::redact(&body))
+            .await?;
+        info!(job = %job_id, url = %target.url, "tied the alerts to a known incident");
+        link_incident(ctx, job_id, project, target, &linked_n, &[]);
+        urls.push(target.url.clone());
+        Outcome::Connected
+    } else if fixed {
+        let message = report::commit_message(&agent_report, shown_n);
+        let mut ready: Vec<(&Worktree, String)> = Vec::new();
         for (wt, _) in &changed {
             git::commit_all(&wt.path, &message).await?;
             let stat = git::last_commit_stat(&wt.path).await;
-            git::push(&wt.repo.path, &wt.repo.remote, &wt.branch, &wt.branch).await?;
-            info!(job = %job_id, repo = %wt.repo.name(), branch = %wt.branch, "pushed");
-            pushed.push((*wt, stat));
-        }
-        for (wt, stat) in &pushed {
             let body = report::render(&ReportInput {
                 kind,
-                notification: n,
+                notification: shown_n,
                 project_name: &project.name,
                 server_url: cfg.traceway.server_url(),
                 facts: &facts,
                 report: &agent_report,
                 run: &run_details,
                 evidence: &evidence,
-                diff_stat: stat,
+                diff_stat: &stat,
                 limit: ctx.forge.body_limit(),
+                alerts: &shown,
+                incident: target.as_ref().map(|t| t.url.as_str()),
+                evidence_mode: cfg.forge.evidence,
+                evidence_kept_at: &kept_at,
             });
+            if let Some(what) = redact::find_secret(&body) {
+                return Ok(withhold(ctx, job_id, what, &body));
+            }
+            ready.push((*wt, body));
+        }
+        // Push every repo before opening any PR, so a push failure leaves
+        // no half-published fix behind.
+        for (wt, _) in &ready {
+            git::push(&wt.repo.path, &wt.repo.remote, &wt.branch, &wt.branch).await?;
+            info!(job = %job_id, repo = %wt.repo.name(), branch = %wt.branch, "pushed");
+        }
+        for (wt, body) in &ready {
             let url = ctx
                 .forge
                 .open_pr(
@@ -849,7 +1225,7 @@ async fn run_inner(
                         branch: wt.branch.clone(),
                         base: wt.repo.base_branch.clone(),
                         title: title.clone(),
-                        body: telemetry::redact(&body).into_owned(),
+                        body: telemetry::redact(body).into_owned(),
                         draft: cfg.forge.draft_prs,
                         labels: cfg.forge.labels.clone(),
                         reviewers: cfg.forge.reviewers.clone(),
@@ -859,10 +1235,36 @@ async fn run_inner(
             info!(job = %job_id, %url, "opened pull request");
             urls.push(url);
         }
+        match &target {
+            Some(target) => {
+                let body = report::render_incident_comment(&CommentInput {
+                    alerts: &shown,
+                    report: &agent_report,
+                    run: &run_details,
+                    facts: &facts,
+                    server_url: cfg.traceway.server_url(),
+                    pull_requests: &urls,
+                    limit: ctx.forge.body_limit(),
+                });
+                // The pull request is out. A comment that fails only costs
+                // the link on the incident.
+                if redact::find_secret(&body).is_none()
+                    && let Err(err) = ctx
+                        .forge
+                        .comment(&primary.repo.path, &target.url, &telemetry::redact(&body))
+                        .await
+                {
+                    warn!(job = %job_id, "could not comment on {}: {err:#}", target.url);
+                }
+                link_incident(ctx, job_id, project, target, &linked_n, &urls);
+            }
+            None => open_incident(ctx, job_id, project, &agent_report.title, &urls, &linked_n),
+        }
+        Outcome::PrOpened
     } else {
         let body = report::render(&ReportInput {
             kind,
-            notification: n,
+            notification: shown_n,
             project_name: &project.name,
             server_url: cfg.traceway.server_url(),
             facts: &facts,
@@ -871,7 +1273,14 @@ async fn run_inner(
             evidence: &evidence,
             diff_stat: "",
             limit: ctx.forge.body_limit(),
+            alerts: &shown,
+            incident: None,
+            evidence_mode: cfg.forge.evidence,
+            evidence_kept_at: &kept_at,
         });
+        if let Some(what) = redact::find_secret(&body) {
+            return Ok(withhold(ctx, job_id, what, &body));
+        }
         let url = ctx
             .forge
             .open_issue(
@@ -885,21 +1294,26 @@ async fn run_inner(
             .await?;
         info!(job = %job_id, %url, "opened issue");
         urls.push(url);
-    }
+        open_incident(ctx, job_id, project, &agent_report.title, &urls, &linked_n);
+        Outcome::IssueOpened
+    };
 
-    if ack_after {
+    let to_ack: Vec<&&JobAlert> = linked
+        .iter()
+        .filter(|a| ack_plan(cfg.traceway.acknowledge, &a.n, ack_kind).0)
+        .collect();
+    if !to_ack.is_empty() {
         telemetry::phase("acknowledge");
-        acknowledge(source, n).await;
+        for alert in to_ack {
+            acknowledge(alert.source.as_ref(), &alert.n).await;
+        }
     }
 
     Ok(JobOutcome {
-        outcome: if fixed {
-            Outcome::PrOpened
-        } else {
-            Outcome::IssueOpened
-        },
+        outcome,
         urls,
         note: report::one_line(&agent_report.title, 120),
+        unrelated,
     })
 }
 
