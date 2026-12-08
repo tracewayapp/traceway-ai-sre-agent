@@ -681,6 +681,9 @@ traceway:
   binary: {json.dumps(str(ctx["traceway_recorder"]))}
 forge:
   binary: {json.dumps(str(ctx["gh_stub"]))}
+  # Paste the evidence into the body, so the grader can check what it cites.
+  # Nothing is published: `gh` is the stub.
+  evidence: inline
 projects:
   - traceway_project: {json.dumps(ctx["case_project"])}
     repos:

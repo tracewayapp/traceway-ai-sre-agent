@@ -136,17 +136,16 @@ fn work_key(
     issue_hash: &Option<String>,
     rule_id: Option<i64>,
     page_id: Option<i64>,
-    created_at: Option<DateTime<Utc>>,
     uid: &str,
 ) -> String {
     if let Some(hash) = issue_hash {
         return hash.clone();
     }
-    match (rule_id, created_at, page_id) {
-        // One job per rule per day, so a flapping alert does not open a new
-        // issue on every firing.
-        (Some(rule), Some(at), _) => format!("rule-{rule}-{}", at.format("%Y%m%d")),
-        (_, _, Some(page)) => format!("page-{page}"),
+    match (rule_id, page_id) {
+        // One key per rule, with no date in it. A rule that fires again is
+        // added to the incident it belongs to, however many days later.
+        (Some(rule), _) => format!("rule-{rule}"),
+        (_, Some(page)) => format!("page-{page}"),
         _ => format!("alert-{}", &fnv1a(uid)[..12]),
     }
 }
@@ -163,13 +162,7 @@ pub fn notification_from_page(page: &Page, project_id: &str) -> Notification {
         refs.hash.clone()
     };
     let uid = format!("page:{}", page.id);
-    let key = work_key(
-        &issue_hash,
-        page.rule_id,
-        Some(page.id),
-        page.created_at,
-        &uid,
-    );
+    let key = work_key(&issue_hash, page.rule_id, Some(page.id), &uid);
     Notification {
         uid,
         key,
@@ -206,7 +199,7 @@ pub fn notification_from_history(entry: &HistoryEntry, project_id: &str) -> Noti
         ))
     );
     let rule_id = (entry.rule_id != 0).then_some(entry.rule_id);
-    let key = work_key(&refs.hash, rule_id, None, entry.created_at, &uid);
+    let key = work_key(&refs.hash, rule_id, None, &uid);
     Notification {
         uid,
         key,
@@ -522,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn page_without_issue_uses_rule_and_day() {
+    fn page_without_issue_uses_the_rule() {
         let page = Page {
             id: 43,
             rule_id: Some(9),
@@ -530,7 +523,7 @@ mod tests {
             created_at: "2026-11-25T21:55:00Z".parse().ok(),
             ..Default::default()
         };
-        assert_eq!(notification_from_page(&page, "proj").key, "rule-9-20261125");
+        assert_eq!(notification_from_page(&page, "proj").key, "rule-9");
 
         let bare = Page {
             id: 44,

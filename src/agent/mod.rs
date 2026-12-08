@@ -110,11 +110,24 @@ pub struct AgentReport {
     pub next_steps: String,
     pub confidence: String,
     pub evidence: Vec<EvidenceRef>,
+    /// Link of the known incident this alert belongs to, from the incidents
+    /// file, or empty for a new incident.
+    pub incident: String,
+    /// The comment for that incident: what fired, why it is the same
+    /// problem, and what is new. Empty without an incident.
+    pub update: String,
+    /// Ids of alerts in the job that turned out not to be part of this
+    /// incident. Each one is investigated again on its own.
+    pub unrelated_alerts: Vec<String>,
 }
 
 impl AgentReport {
     pub fn is_fixed(&self) -> bool {
         self.status.trim().eq_ignore_ascii_case("fixed")
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("connected")
     }
 
     /// Remove the telemetry token from every field, in case the tool read
@@ -129,6 +142,7 @@ impl AgentReport {
             &mut self.verification,
             &mut self.why_not_fixed,
             &mut self.next_steps,
+            &mut self.update,
         ] {
             if let std::borrow::Cow::Owned(clean) = crate::telemetry::redact(field) {
                 *field = clean;
@@ -288,10 +302,11 @@ pub fn report_schema() -> Value {
         "additionalProperties": false,
         "required": [
             "status", "key", "title", "impact", "root_cause", "fix_summary", "verification",
-            "why_not_fixed", "next_steps", "reasoning", "confidence", "evidence"
+            "why_not_fixed", "next_steps", "reasoning", "confidence", "evidence", "incident",
+            "update", "unrelated_alerts"
         ],
         "properties": {
-            "status": {"type": "string", "enum": ["fixed", "not_fixed"]},
+            "status": {"type": "string", "enum": ["fixed", "not_fixed", "connected"]},
             "key": text("The job key, copied exactly"),
             "title": text("One line under 80 characters naming the problem a user would recognise"),
             "impact": text(
@@ -328,6 +343,19 @@ pub fn report_schema() -> Value {
                         "file": text("File name inside the evidence folder")
                     }
                 }
+            },
+            "incident": text(
+                "When the alert belongs to a known incident: its url, copied exactly from the \
+                 incidents file. Empty for a new incident"
+            ),
+            "update": text(
+                "When incident is set: the comment for it, two to six sentences. What fired, \
+                 why it is the same problem, and what is new. Empty otherwise"
+            ),
+            "unrelated_alerts": {
+                "type": "array",
+                "description": "Ids of alerts in this job that are not part of this incident",
+                "items": {"type": "string"}
             }
         }
     })
