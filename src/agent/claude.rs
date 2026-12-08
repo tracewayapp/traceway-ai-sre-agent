@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
-    AgentFailure, AgentRequest, AgentRun, CodingAgent, FailureKind, SCRUBBED_ENV, parse_report,
-    path_with_prefix, report_schema, save_log, timeout,
+    AgentFailure, AgentRequest, AgentRun, CodingAgent, FailureKind, SCRUBBED_ENV, failure_parts,
+    parse_output, path_with_prefix, save_log, timeout,
 };
 use crate::config::{AgentConfig, PermissionMode};
 use crate::exec::{Cmd, head, tail};
@@ -24,8 +24,9 @@ const BASE_TOOLS: &[&str] = &[
     "TodoWrite",
 ];
 
-/// Read-only shell commands the agent needs to investigate.
-const READ_COMMANDS: &[&str] = &[
+/// Read-only shell commands the agent needs to investigate. OpenCode's
+/// restricted mode allows the same.
+pub const READ_COMMANDS: &[&str] = &[
     "traceway",
     "jq",
     "git diff",
@@ -37,6 +38,9 @@ const READ_COMMANDS: &[&str] = &[
     "rg",
     "grep",
     "ls",
+    // Reads a file, as head and tail already can; models reach for it to
+    // look at evidence they saved.
+    "cat",
     "head",
     "tail",
     "wc",
@@ -227,10 +231,12 @@ impl CodingAgent for ClaudeCode {
 
     async fn run(&self, request: &AgentRequest) -> Result<AgentRun> {
         // With telemetry on, the tool prints every message as it happens
-        // and the recorder turns the stream into spans. Without it, nothing
-        // changes: one JSON result at the end.
+        // and the recorder turns the stream into spans. A transcript reads
+        // the same stream. Without either, nothing changes: one JSON result
+        // at the end.
         let recorder = crate::telemetry::claude_recorder(&request.prompt);
-        let mut cmd = if recorder.is_some() {
+        let observer = request.observer(&self.cfg);
+        let mut cmd = if recorder.is_some() || observer.is_some() {
             self.base("stream-json")
                 .arg("--verbose")
                 .args(self.stream_flags().await)
@@ -238,7 +244,7 @@ impl CodingAgent for ClaudeCode {
             self.base("json")
         };
         cmd = cmd
-            .args(["--json-schema", &report_schema().to_string()])
+            .args(["--json-schema", &request.output_schema().to_string()])
             .arg("--plugin-dir")
             .arg(&request.plugin_dir);
         for dir in &request.extra_dirs {
@@ -276,15 +282,28 @@ impl CodingAgent for ClaudeCode {
             cmd = cmd.env_remove(key);
         }
 
-        if let Some(recorder) = &recorder {
-            cmd = cmd.on_stdout_line(recorder.sink());
+        if recorder.is_some() || observer.is_some() {
+            let mut spans = recorder.as_ref().map(|recorder| recorder.sink());
+            let observer = observer.clone();
+            cmd = cmd.on_stdout_line(move |line| {
+                if let Some(observer) = &observer {
+                    observer.feed(line);
+                }
+                spans.as_mut().is_none_or(|sink| sink(line))
+            });
         }
 
+        if let Some(observer) = &observer {
+            cmd = cmd.stop_on(observer.stop_signal());
+        }
         let display = cmd.display();
         let result = match cmd.run().await {
             Ok(out) => {
                 save_log(&request.log_path, &display, &out.stdout, &out.stderr);
-                self.read_result(&out)
+                match observer.as_ref().and_then(|o| o.stop_reason()) {
+                    Some(reason) => Err(AgentFailure::error(FailureKind::Stopped, reason, &out)),
+                    None => self.read_result(request, &out),
+                }
             }
             Err(err) => Err(err),
         };
@@ -294,6 +313,14 @@ impl CodingAgent for ClaudeCode {
         if let Some(recorder) = &recorder {
             recorder.finish(result.as_ref().err().map(crate::telemetry::run_failure));
         }
+        if let Some(observer) = &observer {
+            let failure = result.as_ref().err().map(failure_parts);
+            observer.finish(
+                failure
+                    .as_ref()
+                    .map(|(kind, message)| (kind.as_str(), message.as_str())),
+            );
+        }
         result
     }
 }
@@ -301,7 +328,7 @@ impl CodingAgent for ClaudeCode {
 impl ClaudeCode {
     /// Turn the finished process into a report, or into the reason there is
     /// none.
-    fn read_result(&self, out: &crate::exec::Output) -> Result<AgentRun> {
+    fn read_result(&self, request: &AgentRequest, out: &crate::exec::Output) -> Result<AgentRun> {
         if out.timed_out {
             return Err(AgentFailure::error(
                 FailureKind::Timeout,
@@ -351,14 +378,15 @@ impl ClaudeCode {
             ));
         }
 
-        let report = match message.get("structured_output") {
-            Some(value) if !value.is_null() => parse_report(value),
-            _ => parse_report(message.get("result").unwrap_or(&Value::Null)),
+        let (report, answer) = match message.get("structured_output") {
+            Some(value) if !value.is_null() => parse_output(request, value),
+            _ => parse_output(request, message.get("result").unwrap_or(&Value::Null)),
         }
         .map_err(|err| AgentFailure::error(FailureKind::BadReport, format!("{err:#}"), out))?;
 
         Ok(AgentRun {
             report,
+            answer,
             cost_usd: message.get("total_cost_usd").and_then(Value::as_f64),
             turns: message.get("num_turns").and_then(Value::as_u64),
             session_id: message
@@ -387,6 +415,7 @@ mod tests {
             "Bash(traceway *)",
             "Bash(git diff)",
             "Bash(git diff *)",
+            "Bash(cat *)",
             "Bash(cargo test)",
             "Bash(cargo test *)",
             "Bash(npm run build *)",

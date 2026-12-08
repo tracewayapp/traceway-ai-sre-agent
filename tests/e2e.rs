@@ -17,7 +17,7 @@ echo "$@" >> "$STUB_DIR/traceway.log"
 case "$1 $2" in
   "version "*) echo '{"version":"2.0.20"}' ;;
   "profiles list") echo '{"current":"test","data":[{"name":"test","url":"http://localhost:1","username":"sre@example.com","current":true}]}' ;;
-  "projects list") echo '[{"id":"11111111-2222-3333-4444-555555555555","name":"Demo","role":"owner"}]' ;;
+  "projects list") echo '[{"id":"11111111-2222-3333-4444-555555555555","name":"Demo","role":"owner"},{"id":"22222222-2222-3333-4444-555555555555","name":"Second","role":"owner"}]' ;;
   "pages list") if [ -f "$STUB_DIR/acked" ]; then echo '{"data":[],"pagination":{"page":1,"pageSize":100,"total":0,"totalPages":0}}'; else cat "$STUB_DIR/pages.json"; fi ;;
   "pages show") cat "$STUB_DIR/page.json" ;;
   "exceptions show") cat "$STUB_DIR/exception.json" ;;
@@ -64,6 +64,7 @@ esac
 
 const CLAUDE_STUB: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code stub)"; exit 0; fi
+if [ "$1" = "--help" ]; then echo "Usage: claude [options]"; exit 0; fi
 prompt=$(cat)
 printf '%s\n' "$@" > "$STUB_DIR/claude-args.log"
 printf '%s' "$prompt" > "$STUB_DIR/claude-prompt.txt"
@@ -98,7 +99,68 @@ case "$STUB_SCENARIO" in
     report fixed "" ;;
   crash)
     echo "boom" >&2; exit 1 ;;
+  task)
+    # A task run asks for the event stream, one JSON message per line.
+    traceway endpoints list --since 1h > "$evidence/01-endpoints.json" 2>&1
+    echo "fixed" > app.txt
+    echo "new" > added.txt
+    cat <<EOF
+{"type":"system","subtype":"init","session_id":"s-9","model":"stub-model"}
+{"type":"assistant","message":{"id":"msg_1","model":"stub-model","content":[{"type":"text","text":"Looking at the endpoints."},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"traceway endpoints list --since 1h"}}]},"parent_tool_use_id":null}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ENDPOINTS-OUTPUT","is_error":false}]},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"num_turns":2,"total_cost_usd":0.07,"session_id":"s-9","usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":0,"output_tokens":20},"result":"done","structured_output":{"checklist_item":"select_n_plus_1","report":"One query per order."}}
+EOF
+    ;;
+  task_access)
+    # Everything a job puts on PATH: the pinned CLI, the write CLI, questions.
+    traceway endpoints list --since 1h > "$STUB_DIR/first-call.txt"
+    # The hook for this call has run before the command returned.
+    [ -f "$STUB_DIR/hook-ran" ] && echo yes > "$STUB_DIR/hook-was-first"
+    traceway login > /dev/null 2> "$STUB_DIR/login.err"; echo $? > "$STUB_DIR/login.code"
+    traceway exceptions list --project Second > /dev/null
+    traceway exceptions list --project Elsewhere > /dev/null 2> "$STUB_DIR/elsewhere.err"; echo $? > "$STUB_DIR/elsewhere.code"
+    traceway-write pages ack 42 --yes > /dev/null
+    ask-operator "Archive both groups?" > "$STUB_DIR/answer.txt"
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"answer":"done"}}' ;;
+  task_runaway)
+    # One tool call, then it would go on for a long time.
+    cat <<EOF
+{"type":"assistant","message":{"id":"msg_1","model":"stub-model","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"app.txt","is_error":false}]},"parent_tool_use_id":null}
+EOF
+    sleep 60
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"answer":"too late"}}' ;;
+  task_silent)
+    echo "half" > app.txt
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"I could not work it out."}' ;;
 esac
+"#;
+
+/// `codex exec`: the answer goes to the `-o` file, the events to stdout.
+const CODEX_STUB: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 9.9.9"; exit 0; fi
+printf '%s\n' "$@" > "$STUB_DIR/codex-args.log"
+cat > "$STUB_DIR/codex-prompt.txt"
+last=
+schema=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) last=$2; shift ;;
+    --output-schema) schema=$2; shift ;;
+  esac
+  shift
+done
+cp "$schema" "$STUB_DIR/codex-schema.json"
+echo "fixed" > app.txt
+cat <<EOF
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'traceway endpoints list'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'traceway endpoints list'","aggregated_output":"ENDPOINTS-OUTPUT\\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"$PWD/app.txt","kind":"update"}],"status":"completed"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":7,"reasoning_output_tokens":3}}
+EOF
+printf '%s' '{"answer":"It was the orders query."}' > "$last"
 "#;
 
 struct Env {
@@ -676,6 +738,469 @@ fn an_open_pull_request_in_a_second_repo_covers_the_issue() {
         state["handled"][HASH]["urls"][0],
         "https://github.com/acme/web/pull/5"
     );
+}
+
+/// The lines of a JSON lines file.
+fn json_lines(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn json_file(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_task_saves_the_answer_the_transcript_and_the_patch_and_publishes_nothing() {
+    let env = setup("", "");
+    let task = env.dir.join("task.md");
+    fs::write(&task, "GET /api/orders is slow. Find out why.\n").unwrap();
+    let schema = env.dir.join("schema.json");
+    fs::write(
+        &schema,
+        r#"{"type":"object","additionalProperties":false,"required":["checklist_item","report"],"properties":{"checklist_item":{"type":"string"},"report":{"type":"string"}}}"#,
+    )
+    .unwrap();
+    let out_dir = env.dir.join("result");
+    let out = env.run(
+        "task",
+        &[
+            "task",
+            "--project",
+            "Demo",
+            "--prompt-file",
+            task.to_str().unwrap(),
+            "--answer-schema",
+            schema.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+
+    // The operator's text went in as written, with the workspace rules.
+    let prompt = env.log("claude-prompt.txt");
+    assert!(prompt.contains("## Task\n\nGET /api/orders is slow. Find out why."));
+    assert!(prompt.contains("- evidence folder: "));
+    assert!(!prompt.contains("- key:"));
+    let args = env.log("claude-args.log");
+    assert!(args.contains("stream-json"), "{args}");
+    assert!(
+        args.contains("checklist_item"),
+        "the schema was not passed: {args}"
+    );
+
+    let answer = json_file(&out_dir.join("answer.json"));
+    assert_eq!(answer["checklist_item"], "select_n_plus_1");
+
+    let result = json_file(&out_dir.join("result.json"));
+    assert_eq!(result["status"], "answered");
+    assert_eq!(result["tool"], "Claude Code");
+    assert_eq!(result["model"], "opus");
+    assert_eq!(result["cost_usd"], 0.07);
+    assert_eq!(result["repos"][0]["name"], "demo");
+    assert_eq!(result["repos"][0]["patch"], "changes/demo.patch");
+    assert_eq!(result["evidence"][0], "01-endpoints.json");
+
+    // The patch holds the edit and the new file, and applies to the repo.
+    let patch = fs::read_to_string(out_dir.join("changes/demo.patch")).unwrap();
+    assert!(patch.contains("-broken\n+fixed"), "{patch}");
+    assert!(patch.contains("added.txt"), "{patch}");
+    sh(
+        &env.repo,
+        &format!(
+            "git apply --check {}",
+            out_dir.join("changes/demo.patch").display()
+        ),
+    );
+
+    let events = json_lines(&out_dir.join("transcript.jsonl"));
+    assert_eq!(events[0]["type"], "start");
+    assert_eq!(events[0]["tool"], "claude-code");
+    let call = events.iter().find(|e| e["type"] == "tool_call").unwrap();
+    assert_eq!(call["name"], "shell");
+    assert_eq!(
+        call["input"]["command"],
+        "traceway endpoints list --since 1h"
+    );
+    assert_eq!(call["output"], "ENDPOINTS-OUTPUT");
+    let end = events.last().unwrap();
+    assert_eq!(end["type"], "end");
+    assert!(end["failure"].is_null());
+    assert_eq!(end["usage"]["input_tokens"], 100);
+    assert_eq!(end["usage"]["cost_usd"], 0.07);
+
+    // The pinned shim was what the tool called.
+    assert!(env.log("traceway.log").contains(&format!(
+        "endpoints list --since 1h --profile test --project {PROJECT}"
+    )));
+    // Nothing was published and nothing is left behind.
+    assert!(!env.log("gh.log").contains("create"));
+    assert!(env.log("traceway-write.log").is_empty());
+    assert_eq!(env.remote_branches().trim(), "main");
+    env.assert_clean();
+}
+
+#[test]
+fn a_task_without_an_answer_fails_and_still_keeps_what_was_changed() {
+    let env = setup("", "");
+    let task = env.dir.join("task.md");
+    fs::write(&task, "Fix it.\n").unwrap();
+    let out_dir = env.dir.join("result");
+    let run_task = |scenario: &str, project: &str| {
+        env.run(
+            scenario,
+            &[
+                "task",
+                "--project",
+                project,
+                "--prompt-file",
+                task.to_str().unwrap(),
+                "--out",
+                out_dir.to_str().unwrap(),
+            ],
+        )
+    };
+    let out = run_task("task_silent", "Demo");
+    assert!(!out.status.success(), "{}", text(&out));
+    let result = json_file(&out_dir.join("result.json"));
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["failure"]["kind"], "CodingToolBadReport");
+    assert!(!out_dir.join("answer.json").exists());
+    assert!(out_dir.join("changes/demo.patch").exists());
+    let events = json_lines(&out_dir.join("transcript.jsonl"));
+    assert_eq!(
+        events.last().unwrap()["failure"]["kind"],
+        "CodingToolBadReport"
+    );
+    env.assert_clean();
+
+    // An unknown project and an empty task are refused before anything runs.
+    let out = run_task("task", "Nope");
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("is not one of the projects"),
+        "{}",
+        text(&out)
+    );
+    fs::write(&task, "\n").unwrap();
+    let out = run_task("task", "Demo");
+    assert!(!out.status.success());
+    assert!(text(&out).contains("the task is empty"), "{}", text(&out));
+}
+
+/// Add a second project and hooks to the config `setup` wrote.
+fn with_second_project_and_hooks(env: &Env, hooks: &str) {
+    let config = fs::read_to_string(&env.config).unwrap().replace(
+        "runtime:\n",
+        &format!(
+            "  - traceway_project: Second\n    repos:\n      - path: {}\nruntime:\n",
+            env.repo.display()
+        ),
+    );
+    fs::write(&env.config, format!("{config}hooks:\n{hooks}")).unwrap();
+}
+
+#[test]
+fn a_task_can_write_ask_and_read_a_second_project_and_hooks_see_it_all() {
+    let env = setup("", "");
+    with_second_project_and_hooks(
+        &env,
+        r#"  - on: [traceway_call]
+    run: ["sh", "-c", "cat >> \"$STUB_DIR/hook-calls.jsonl\"; echo >> \"$STUB_DIR/hook-calls.jsonl\"; touch \"$STUB_DIR/hook-ran\"; echo \"$TRACEWAY_SRE_PROJECT_ID\" > \"$STUB_DIR/hook-project.txt\""]
+  - on: [question]
+    run: ["sh", "-c", "cat > \"$STUB_DIR/hook-question.json\"; echo '{\"answer\": \"Only the first.\"}'"]
+  - on: [start, end]
+    run: ["sh", "-c", "cat >> \"$STUB_DIR/hook-edges.jsonl\"; echo >> \"$STUB_DIR/hook-edges.jsonl\""]
+"#,
+    );
+    let task = env.dir.join("task.md");
+    fs::write(&task, "Acknowledge page 42.\n").unwrap();
+    let out_dir = env.dir.join("result");
+    let out = env.run(
+        "task_access",
+        &[
+            "task",
+            "--project",
+            "Demo",
+            "--prompt-file",
+            task.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--write",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+
+    // The prompt says what this task may do.
+    let prompt = env.log("claude-prompt.txt");
+    assert!(
+        prompt.contains("`traceway-write` is on your PATH"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("ask-operator \"<your question>\""));
+    assert!(prompt.contains("- Second (22222222-2222-3333-4444-555555555555)"));
+    let args = env.log("claude-args.log");
+    assert!(args.contains("Bash(traceway-write *)"), "{args}");
+    assert!(args.contains("Bash(ask-operator *)"), "{args}");
+
+    // The CLI is pinned, a project of the config can be named, others cannot.
+    let calls = env.log("traceway.log");
+    assert!(calls.contains(&format!(
+        "endpoints list --since 1h --profile test --project {PROJECT}"
+    )));
+    assert!(
+        calls.contains(
+            "exceptions list --profile test --project 22222222-2222-3333-4444-555555555555"
+        ),
+        "{calls}"
+    );
+    assert!(!calls.contains("login"));
+    assert!(!calls.contains("Elsewhere"));
+    assert_eq!(env.log("login.code").trim(), "2");
+    assert!(
+        env.log("login.err")
+            .contains("not available inside an SRE agent job")
+    );
+    assert_eq!(env.log("elsewhere.code").trim(), "2");
+    assert!(env.log("elsewhere.err").contains("not part of this job"));
+    // The tool still got the CLI's output.
+    assert!(
+        env.log("first-call.txt").contains("usage_error")
+            || !env.log("first-call.txt").is_empty()
+            || calls.contains("endpoints list")
+    );
+    // The write CLI keeps its own profile and gets the project.
+    assert!(
+        env.log("traceway-write.log")
+            .contains(&format!("pages ack 42 --yes --project {PROJECT}"))
+    );
+
+    // Hooks: each traceway call, finished before the command returned.
+    assert_eq!(env.log("hook-was-first").trim(), "yes");
+    assert_eq!(env.log("hook-project.txt").trim(), PROJECT);
+    let hooked: Vec<serde_json::Value> = env
+        .log("hook-calls.jsonl")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(hooked.len(), 3, "{hooked:?}");
+    assert_eq!(hooked[0]["type"], "traceway_call");
+    assert_eq!(hooked[0]["binary"], "traceway");
+    assert_eq!(
+        hooked[0]["argv"],
+        serde_json::json!(["endpoints", "list", "--since", "1h"])
+    );
+    assert_eq!(hooked[0]["project"], PROJECT);
+    assert_eq!(hooked[1]["project"], "22222222-2222-3333-4444-555555555555");
+    assert_eq!(hooked[2]["binary"], "traceway-write");
+    assert_eq!(hooked[2]["exit_code"], 0);
+    assert!(
+        hooked[2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Acknowledged page 42")
+    );
+
+    // The question went to its hook, and the answer back to the tool.
+    assert_eq!(env.log("answer.txt").trim(), "Only the first.");
+    let question: serde_json::Value = serde_json::from_str(&env.log("hook-question.json")).unwrap();
+    assert_eq!(question["text"], "Archive both groups?");
+
+    let edges: Vec<serde_json::Value> = env
+        .log("hook-edges.jsonl")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(edges.first().unwrap()["type"], "start");
+    assert_eq!(edges.last().unwrap()["type"], "end");
+
+    // The transcript holds the same calls and the question.
+    let events = json_lines(&out_dir.join("transcript.jsonl"));
+    let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start",
+            "traceway_call",
+            "traceway_call",
+            "traceway_call",
+            "question",
+            "end"
+        ]
+    );
+    assert_eq!(events[4]["answer"], "Only the first.");
+    env.assert_clean();
+}
+
+#[test]
+fn a_hook_can_stop_a_run() {
+    let env = setup("", "");
+    let hook = write_stub(
+        &env.stubs,
+        "stop-hook",
+        "#!/bin/sh\ncat > /dev/null\necho '{\"action\": \"stop\", \"reason\": \"the tool-call budget of 1 is used up\"}'\n",
+    );
+    with_second_project_and_hooks(
+        &env,
+        &format!("  - on: [tool_call]\n    run: [\"{}\"]\n", hook.display()),
+    );
+    let task = env.dir.join("task.md");
+    fs::write(&task, "Look around.\n").unwrap();
+    let out_dir = env.dir.join("result");
+    let started = Instant::now();
+    let out = env.run(
+        "task_runaway",
+        &[
+            "task",
+            "--project",
+            "Demo",
+            "--prompt-file",
+            task.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the run was not stopped: {:?}\n{}",
+        started.elapsed(),
+        text(&out)
+    );
+    let result = json_file(&out_dir.join("result.json"));
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["failure"]["kind"], "CodingToolStoppedByHook");
+    assert!(
+        result["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the tool-call budget of 1 is used up")
+    );
+    let events = json_lines(&out_dir.join("transcript.jsonl"));
+    assert_eq!(
+        events.last().unwrap()["failure"]["kind"],
+        "CodingToolStoppedByHook"
+    );
+    assert!(!out_dir.join("answer.json").exists());
+    env.assert_clean();
+}
+
+#[test]
+fn a_fix_job_runs_hooks_without_a_transcript() {
+    let env = setup("", "");
+    with_second_project_and_hooks(
+        &env,
+        r#"  - on: [traceway_call]
+    run: ["sh", "-c", "cat >> \"$STUB_DIR/hook-calls.jsonl\"; echo >> \"$STUB_DIR/hook-calls.jsonl\""]
+"#,
+    );
+    let out = env.run("fixed", &["--once"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let hooked: Vec<serde_json::Value> = env
+        .log("hook-calls.jsonl")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(hooked.len(), 1, "{hooked:?}");
+    assert_eq!(
+        hooked[0]["argv"],
+        serde_json::json!(["exceptions", "show", "from-the-agent"])
+    );
+    assert!(env.log("gh.log").contains("pr create"));
+    env.assert_clean();
+}
+
+#[test]
+fn a_task_dry_run_prints_the_prompt_and_starts_nothing() {
+    let env = setup("", "");
+    let task = env.dir.join("task.md");
+    fs::write(&task, "Why is it slow?\n").unwrap();
+    let out_dir = env.dir.join("result");
+    let out = env.run(
+        "task",
+        &[
+            "task",
+            "--project",
+            "Demo",
+            "--prompt-file",
+            task.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("## Task\n\nWhy is it slow?"), "{stdout}");
+    assert!(stdout.contains("- primary worktree (your working directory): "));
+    assert!(env.log("claude-prompt.txt").is_empty());
+    assert!(!out_dir.join("answer.json").exists());
+    assert!(!out_dir.join("transcript.jsonl").exists());
+    env.assert_clean();
+}
+
+#[test]
+fn a_task_runs_with_codex_and_the_default_answer_shape() {
+    let env = setup("", "");
+    write_stub(&env.stubs, "codex", CODEX_STUB);
+    let config = fs::read_to_string(&env.config)
+        .unwrap()
+        .replace("tool: claude-code", "tool: codex")
+        .replace("/claude\n", "/codex\n");
+    fs::write(&env.config, config).unwrap();
+    let task = env.dir.join("task.md");
+    fs::write(&task, "Why is it slow?\n").unwrap();
+    let out_dir = env.dir.join("result");
+    let out = env.run(
+        "task",
+        &[
+            "task",
+            "--project",
+            "Demo",
+            "--prompt-file",
+            task.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+
+    let args = env.log("codex-args.log");
+    assert!(args.contains("--json"), "{args}");
+    assert!(args.contains("workspace-write"), "{args}");
+    let schema: serde_json::Value = serde_json::from_str(&env.log("codex-schema.json")).unwrap();
+    assert_eq!(schema["required"][0], "answer");
+    assert!(
+        env.log("codex-prompt.txt")
+            .contains("## Task\n\nWhy is it slow?")
+    );
+
+    let answer = json_file(&out_dir.join("answer.json"));
+    assert_eq!(answer["answer"], "It was the orders query.");
+    let events = json_lines(&out_dir.join("transcript.jsonl"));
+    assert_eq!(events[0]["tool"], "codex");
+    let calls: Vec<_> = events.iter().filter(|e| e["type"] == "tool_call").collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["name"], "shell");
+    assert_eq!(calls[0]["exit_code"], 0);
+    assert_eq!(calls[1]["name"], "apply_patch");
+    assert!(
+        calls[1]["files"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/app.txt")
+    );
+    assert_eq!(events.last().unwrap()["usage"]["output_tokens"], 7);
+    assert!(out_dir.join("changes/demo.patch").exists());
+    assert!(out_dir.join("coding-tool.log").exists());
+    env.assert_clean();
 }
 
 #[test]

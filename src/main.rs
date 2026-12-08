@@ -1,7 +1,9 @@
 //! traceway-sre-agent: watch a Traceway server for notifications and open
 //! fix pull requests with Claude Code or Codex.
 
-use traceway_sre_agent::{check, config, daemon, service, supervisor, telemetry, update};
+use traceway_sre_agent::{
+    check, config, daemon, service, shim, supervisor, task, telemetry, update,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,7 +19,7 @@ use daemon::RunOptions;
     name = "traceway-sre-agent",
     version,
     about = "Watches a Traceway server for notifications and opens fix pull requests with Claude Code or Codex",
-    after_help = "Typical use:\n  traceway-sre-agent config\n  traceway-sre-agent --config config.yaml --check\n  traceway-sre-agent --config config.yaml --once --dry-run\n  traceway-sre-agent --config config.yaml trigger --project Backend --issue 927eb0316311e138\n  traceway-sre-agent --config config.yaml supervise\n  traceway-sre-agent --config config.yaml service install"
+    after_help = "Typical use:\n  traceway-sre-agent config\n  traceway-sre-agent --config config.yaml --check\n  traceway-sre-agent --config config.yaml --once --dry-run\n  traceway-sre-agent --config config.yaml trigger --project Backend --issue 927eb0316311e138\n  traceway-sre-agent --config config.yaml task --project Backend --prompt-file task.md --out ./task-result\n  traceway-sre-agent --config config.yaml supervise\n  traceway-sre-agent --config config.yaml service install"
 )]
 struct Cli {
     /// Path to the YAML config. Defaults to ./config.yaml, then
@@ -65,6 +67,34 @@ enum Command {
         /// Issue hash (16 hex characters), as shown in the Traceway issue URL
         #[arg(long)]
         issue: String,
+    },
+    /// Run one task you describe, with the access a fix job has, and save what the
+    /// coding tool answered and did. Nothing is committed, pushed or opened
+    Task {
+        /// Traceway project id or name, as written in the config file
+        #[arg(long)]
+        project: String,
+        /// File with the task, in plain text or Markdown. `-` reads standard input
+        #[arg(long, value_name = "FILE")]
+        prompt_file: PathBuf,
+        /// JSON Schema the final answer must match. Without it the answer is
+        /// {"answer": "<Markdown>"}
+        #[arg(long, value_name = "FILE")]
+        answer_schema: Option<PathBuf>,
+        /// Folder for the results: answer.json, transcript.jsonl, changes/, result.json
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Let the task change Traceway: the tool also gets `traceway-write`
+        #[arg(long)]
+        write: bool,
+        /// Folder of one more skill (with a SKILL.md) to give the tool. Repeatable
+        #[arg(long = "skill", value_name = "DIR")]
+        skills: Vec<PathBuf>,
+        /// Let the tool run a `traceway` command a job normally refuses, such as
+        /// `setup`. It runs as typed, without the pinned profile and project.
+        /// Repeatable
+        #[arg(long = "allow-cli", value_name = "COMMAND")]
+        allow_cli: Vec<String>,
     },
     /// Run the worker under a supervisor that restarts it when it dies
     Supervise,
@@ -230,12 +260,31 @@ fn telemetry_role(cli: &Cli) -> Option<&'static str> {
     match &cli.command {
         None | Some(Command::Run) => Some("worker"),
         Some(Command::Trigger { .. }) => Some("trigger"),
+        Some(Command::Task { .. }) => Some("task"),
         Some(Command::Supervise) => Some("supervisor"),
         Some(Command::Check) | Some(Command::Config) | Some(Command::Service { .. }) => None,
     }
 }
 
+/// The job's own commands call back into this binary. They are not part of
+/// the command line a person uses, and must start fast and quietly.
+fn shim_command() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next()?;
+    let run: fn(&Path, &[String]) -> i32 = match command.as_str() {
+        shim::CLI_COMMAND => shim::cli_main,
+        shim::ASK_COMMAND => shim::ask_main,
+        _ => return None,
+    };
+    let spec = PathBuf::from(args.next()?);
+    let rest: Vec<String> = args.collect();
+    Some(run(&spec, &rest))
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = shim_command() {
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
     let cli = Cli::parse();
     let config_path = cli.config.clone().unwrap_or_else(default_config_path);
 
@@ -303,6 +352,39 @@ async fn run(cli: Cli, config_path: PathBuf) -> ExitCode {
         Command::Trigger { project, issue } => {
             let manual = daemon::ManualTrigger { project, issue };
             run_worker(&config_path, true, cli.dry_run, Some(manual)).await
+        }
+        Command::Task {
+            project,
+            prompt_file,
+            answer_schema,
+            out,
+            write,
+            skills,
+            allow_cli,
+        } => {
+            let cfg = match load_config(&config_path) {
+                Ok(cfg) => cfg,
+                Err(code) => return code,
+            };
+            let opts = task::TaskOptions {
+                project,
+                prompt_file,
+                answer_schema,
+                out,
+                write,
+                skills,
+                allow_cli,
+                dry_run: cli.dry_run,
+            };
+            match task::run(cfg, opts).await {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::FAILURE,
+                Err(err) => {
+                    error!("{err:#}");
+                    telemetry::report_error("TaskFailed", &err);
+                    ExitCode::FAILURE
+                }
+            }
         }
         Command::Supervise => {
             // Fail fast on a broken config instead of looping on it.
@@ -412,6 +494,7 @@ mod tests {
             "check",
             "config",
             "trigger",
+            "task",
             "supervise",
             "service",
             "help",

@@ -44,6 +44,8 @@ pub struct JobCtx {
     pub agent_version: String,
     /// Absolute path of the real `traceway` binary, for the shim.
     pub traceway_bin: PathBuf,
+    /// Every project of the config. A job's tool may read all of them.
+    pub projects: Vec<crate::shim::ShimProject>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,10 +55,10 @@ pub struct JobOutcome {
     pub note: String,
 }
 
-struct Worktree {
-    repo: RepoConfig,
-    path: PathBuf,
-    branch: String,
+pub(crate) struct Worktree {
+    pub(crate) repo: RepoConfig,
+    pub(crate) path: PathBuf,
+    pub(crate) branch: String,
 }
 
 /// Read what Traceway knows about the notification. Every lookup is best
@@ -159,60 +161,87 @@ fn ack_plan(mode: AckMode, n: &Notification, kind: Kind) -> (bool, String) {
     }
 }
 
-/// The `traceway` wrapper the coding tool sees. It pins the profile and
-/// project and refuses commands that would change logins.
-fn shim_script(real: &Path, profile: &str, project_id: &str) -> String {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    format!(
-        r#"#!/bin/sh
-# Written by traceway-sre-agent for one job. Pins the profile and project.
-blocked() {{
-  echo '{{"error":"blocked","message":"this command is not available inside an SRE agent job","exit_code":2}}' >&2
-  exit 2
-}}
-# The CLI accepts its global flags before the command, so the command is
-# the first word that is neither a flag nor the value of one.
-cmd=
-sub=
-skip=
-for arg in "$@"; do
-  if [ -n "$skip" ]; then
-    skip=
-    continue
-  fi
-  case "$arg" in
-    # After `--` the pinned flags below would count as plain arguments.
-    --) blocked ;;
-    --profile|--project|--output|-o|--fields) skip=1 ;;
-    -*) ;;
-    *)
-      if [ -z "$cmd" ]; then
-        cmd=$arg
-      elif [ -z "$sub" ]; then
-        sub=$arg
-      fi
-      ;;
-  esac
-done
-case "$cmd" in
-  login|logout|profiles|mcp|setup|tokens) blocked ;;
-  projects) [ "$sub" = "list" ] || blocked ;;
-esac
-exec {} "$@" --profile {} --project {}
-"#,
-        quote(&real.to_string_lossy()),
-        quote(profile),
-        quote(project_id)
-    )
+/// What the coding tool gets on its PATH for one job, and who watches it.
+pub(crate) struct Access<'a> {
+    /// Also give the tool `traceway-write`.
+    pub write: bool,
+    /// Where the transcript goes. `None` writes none.
+    pub transcript_path: Option<&'a Path>,
+    /// `traceway` commands to let through although a job refuses them.
+    pub allow_cli: &'a [String],
 }
 
-fn write_shim(bin_dir: &Path, real: &Path, profile: &str, project_id: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(bin_dir)?;
-    let path = bin_dir.join("traceway");
-    std::fs::write(&path, shim_script(real, profile, project_id))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    Ok(())
+/// Put the job's commands into `bin_dir` and say how the run is observed:
+/// the pinned `traceway`, `traceway-write` when the job may write, and
+/// `ask-operator` when a hook answers questions. Calls are recorded when a
+/// transcript or a hook wants them.
+pub(crate) fn install_access(
+    ctx: &JobCtx,
+    job_dir: &Path,
+    bin_dir: &Path,
+    project_id: &str,
+    job: crate::observe::JobIdent,
+    access: &Access,
+) -> Result<crate::observe::ObserveSpec> {
+    use crate::observe::{HookEvent, ObserveSpec, listens, shim_wait_seconds};
+    use crate::shim::{self, AskSpec, ShimSpec};
+
+    let cfg = &ctx.cfg;
+    let hooks = cfg.hooks.clone();
+    let asks = listens(&hooks, HookEvent::Question);
+    let records = access.transcript_path.is_some() || listens(&hooks, HookEvent::TracewayCall);
+    let spool = (records || asks).then(|| job_dir.join("spool"));
+    let call_spool = if records { spool.clone() } else { None };
+    // A shim always waits until its call is in the transcript, so the call
+    // is written before the tool call that ran it ends. Without hooks that
+    // takes one tick of the observer.
+    let wait_seconds = shim_wait_seconds(&hooks, HookEvent::TracewayCall).max(5);
+
+    shim::install(
+        bin_dir,
+        &ShimSpec {
+            name: "traceway".into(),
+            real: ctx.traceway_bin.clone(),
+            profile: Some(cfg.traceway.profile.clone()),
+            project: project_id.to_string(),
+            projects: ctx.projects.clone(),
+            spool: call_spool.clone(),
+            wait_seconds,
+            allow: access.allow_cli.to_vec(),
+        },
+    )?;
+    if access.write {
+        let real = which::which(&cfg.traceway.write_binary)
+            .with_context(|| format!("`{}` is not on PATH", cfg.traceway.write_binary))?;
+        shim::install(
+            bin_dir,
+            &ShimSpec {
+                name: "traceway-write".into(),
+                real,
+                profile: cfg.traceway.write_profile.clone(),
+                project: project_id.to_string(),
+                projects: ctx.projects.clone(),
+                spool: call_spool,
+                wait_seconds,
+                allow: Vec::new(),
+            },
+        )?;
+    }
+    if asks && let Some(spool) = &spool {
+        shim::install_ask(
+            bin_dir,
+            &AskSpec {
+                spool: spool.clone(),
+                wait_seconds: shim_wait_seconds(&hooks, HookEvent::Question),
+            },
+        )?;
+    }
+    Ok(ObserveSpec {
+        transcript_path: access.transcript_path.map(Path::to_path_buf),
+        hooks,
+        spool,
+        job,
+    })
 }
 
 /// Collect what the coding tool left in the evidence folder. Only files
@@ -288,7 +317,7 @@ fn gather_evidence(dir: &Path, report: &AgentReport) -> (Vec<Evidence>, Vec<Path
     (evidence, images)
 }
 
-fn register_active(ctx: &JobCtx, job_id: &str, key: &str, job_dir: &Path) -> Result<()> {
+pub(crate) fn register_active(ctx: &JobCtx, job_id: &str, key: &str, job_dir: &Path) -> Result<()> {
     ctx.state.update(|s| {
         s.active_jobs.insert(
             job_id.to_string(),
@@ -302,7 +331,7 @@ fn register_active(ctx: &JobCtx, job_id: &str, key: &str, job_dir: &Path) -> Res
     })
 }
 
-async fn create_worktrees(
+pub(crate) async fn create_worktrees(
     ctx: &JobCtx,
     project: &ResolvedProject,
     job_id: &str,
@@ -367,7 +396,7 @@ pub fn report_interrupted(state: &StateStore) {
 }
 
 /// True when a file the tool changed holds the telemetry token.
-fn carries_telemetry_token(path: &Path) -> bool {
+pub(crate) fn carries_telemetry_token(path: &Path) -> bool {
     const MAX_SCANNED: u64 = 32 * 1024 * 1024;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_SCANNED => std::fs::read(path)
@@ -511,13 +540,23 @@ async fn run_inner(
     let evidence_dir = job_dir.join("evidence");
     std::fs::create_dir_all(&evidence_dir)?;
     let bin_dir = job_dir.join("bin");
-    write_shim(
+    let observe = install_access(
+        ctx,
+        job_dir,
         &bin_dir,
-        &ctx.traceway_bin,
-        &cfg.traceway.profile,
         &n.project_id,
+        crate::observe::JobIdent {
+            id: job_id.to_string(),
+            key: n.key.clone(),
+            project_id: n.project_id.clone(),
+        },
+        &Access {
+            write: false,
+            transcript_path: None,
+            allow_cli: &[],
+        },
     )?;
-    let bundle = skills::install(job_dir, ctx.traceway_skill.as_deref())?;
+    let bundle = skills::install(job_dir, ctx.traceway_skill.as_deref(), &[])?;
 
     let restricted = cfg.agent.permission_mode == PermissionMode::Restricted;
     let infos: Vec<WorktreeInfo> = worktrees
@@ -528,6 +567,7 @@ async fn run_inner(
             allowed_commands: w.repo.allowed_commands.clone(),
         })
         .collect();
+    let others = other_projects(ctx, &n.project_id);
     let prompt_text = prompt::build(&PromptInput {
         notification: n,
         server_url: cfg.traceway.server_url(),
@@ -535,6 +575,7 @@ async fn run_inner(
         evidence_dir: &evidence_dir,
         bundle: &bundle,
         restricted,
+        other_projects: &others,
     });
 
     let mut extra_dirs: Vec<PathBuf> = worktrees.iter().skip(1).map(|w| w.path.clone()).collect();
@@ -558,6 +599,8 @@ async fn run_inner(
         log_path: cfg.runtime.log_dir.join(format!("{job_id}.log")),
         // The traceway CLI refreshes its token into this folder.
         sandbox_writable: vec![traceway_state_dir()],
+        answer_schema: None,
+        observe,
     };
 
     telemetry::phase("agent_run");
@@ -588,6 +631,7 @@ async fn run_inner(
                 turns,
                 session_id,
                 denied_commands,
+                ..
             }),
             _,
         ) => {
@@ -859,8 +903,17 @@ async fn run_inner(
     })
 }
 
+/// The projects of the config other than the job's own.
+pub(crate) fn other_projects(ctx: &JobCtx, project_id: &str) -> Vec<crate::shim::ShimProject> {
+    ctx.projects
+        .iter()
+        .filter(|p| p.id != project_id)
+        .cloned()
+        .collect()
+}
+
 /// Where the read CLI keeps its tokens.
-fn traceway_state_dir() -> PathBuf {
+pub(crate) fn traceway_state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -872,7 +925,6 @@ fn traceway_state_dir() -> PathBuf {
 mod tests {
     use super::*;
     use crate::agent::EvidenceRef;
-    use crate::exec::Cmd;
     use crate::traceway::models::Page;
     use crate::traceway::sources::notification_from_page;
 
@@ -905,87 +957,6 @@ mod tests {
             ack_plan(AckMode::OnPr, &alert, Kind::PullRequest),
             (false, String::new())
         );
-    }
-
-    #[tokio::test]
-    async fn shim_pins_profile_and_blocks_login() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real traceway");
-        std::fs::write(&real, "#!/bin/sh\necho \"$@\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = dir.path().join("bin");
-        write_shim(&bin, &real, "it's prod", "proj-1").unwrap();
-        let shim = bin.join("traceway");
-
-        let out = Cmd::new(&shim)
-            .args(["exceptions", "show", "abc", "--project", "other"])
-            .run()
-            .await
-            .unwrap();
-        // Our flags come last, so they win over anything the tool passes.
-        assert_eq!(
-            out.stdout.trim(),
-            "exceptions show abc --project other --profile it's prod --project proj-1"
-        );
-
-        for blocked in [vec!["login"], vec!["logout"], vec!["projects", "use", "x"]] {
-            let out = Cmd::new(&shim).args(&blocked).run().await.unwrap();
-            assert_eq!(out.code, 2, "{blocked:?} should be blocked");
-            assert!(out.stderr.contains("not available"));
-        }
-        let out = Cmd::new(&shim)
-            .args(["projects", "list"])
-            .run()
-            .await
-            .unwrap();
-        assert_eq!(out.code, 0);
-    }
-
-    #[tokio::test]
-    async fn shim_cannot_be_dodged_with_leading_flags_or_a_separator() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real-traceway");
-        std::fs::write(&real, "#!/bin/sh\necho \"$@\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = dir.path().join("bin");
-        write_shim(&bin, &real, "prod", "proj-1").unwrap();
-        let shim = bin.join("traceway");
-
-        // The CLI takes its global flags before the command too, so the
-        // command is not always the first argument.
-        for blocked in [
-            vec!["-o", "json", "logout"],
-            vec!["--yes", "login"],
-            vec!["--profile", "other", "profiles", "use", "other"],
-            vec!["--output=json", "mcp"],
-            vec!["--project", "x", "projects", "-o", "json", "use", "x"],
-            // `--` ends flag parsing, which would turn the pinned flags
-            // into plain arguments and let the tool's own flags win.
-            vec!["exceptions", "list", "--project", "other", "--"],
-        ] {
-            let out = Cmd::new(&shim).args(&blocked).run().await.unwrap();
-            assert_eq!(out.code, 2, "{blocked:?} should be blocked");
-            assert!(out.stderr.contains("not available"));
-        }
-
-        let out = Cmd::new(&shim)
-            .args(["-o", "json", "projects", "--fields", "id", "list"])
-            .run()
-            .await
-            .unwrap();
-        assert_eq!(
-            out.stdout.trim(),
-            "-o json projects --fields id list --profile prod --project proj-1"
-        );
-        // A flag value that happens to be a blocked word is not a command.
-        let out = Cmd::new(&shim)
-            .args(["exceptions", "list", "--search", "login"])
-            .run()
-            .await
-            .unwrap();
-        assert_eq!(out.code, 0);
     }
 
     #[test]
