@@ -31,8 +31,22 @@ struct RepoView {
     name_with_owner: String,
     #[serde(default)]
     url: String,
+    /// Empty for a GitHub App: GitHub reports this for people only.
     #[serde(default)]
     viewer_permission: String,
+}
+
+impl RepoView {
+    fn push_access(&self) -> Result<String> {
+        match self.viewer_permission.as_str() {
+            known @ ("ADMIN" | "MAINTAIN" | "WRITE") => Ok(known.to_lowercase()),
+            "" => Ok("GitHub App, push access not checked".to_string()),
+            other => bail!(
+                "{} is reachable, but your permission is {other}. Pushing a branch needs WRITE",
+                self.name_with_owner,
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -238,18 +252,10 @@ impl Forge for GithubGh {
 
     async fn check_repo(&self, repo: &Path) -> Result<String> {
         let view = self.repo_view(repo).await?;
-        match view.viewer_permission.as_str() {
-            "ADMIN" | "MAINTAIN" | "WRITE" => {}
-            other => bail!(
-                "{} is reachable, but your permission is {}. Pushing a branch needs WRITE",
-                view.name_with_owner,
-                if other.is_empty() { "unknown" } else { other }
-            ),
-        }
         Ok(format!(
             "{} ({})",
             view.name_with_owner,
-            view.viewer_permission.to_lowercase()
+            view.push_access()?
         ))
     }
 
@@ -563,6 +569,15 @@ mod tests {
         assert_eq!(safe_file_name("before fix (1).png"), "before-fix--1-.png");
         assert_eq!(safe_file_name("../../etc/passwd"), "etc-passwd");
         assert_eq!(safe_file_name("..."), "file");
+    }
+
+    #[test]
+    fn push_access_accepts_an_app_and_refuses_a_reader() {
+        for (permission, accepted) in [("", true), ("WRITE", true), ("READ", false)] {
+            let printed = format!(r#"{{"nameWithOwner":"o/r","viewerPermission":"{permission}"}}"#);
+            let view: RepoView = serde_json::from_str(&printed).unwrap();
+            assert_eq!(view.push_access().is_ok(), accepted, "{permission}");
+        }
     }
 
     #[tokio::test]
